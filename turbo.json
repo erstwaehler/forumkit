@@ -9,6 +9,10 @@
       "dependsOn": ["^build"],
       "outputs": ["dist/**"]
     },
+    "@forumkit/identity#build": {
+      "dependsOn": ["^build"],
+      "outputs": ["dist/**"]
+    },
     "check": {
       "dependsOn": ["^check"],
       "outputs": []

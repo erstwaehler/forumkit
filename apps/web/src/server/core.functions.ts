@@ -1,4 +1,3 @@
-import { requireAppEnvironment } from '@forumkit/config/runtime';
 import type { CoreV1 } from '@forumkit/proto';
 import { getCoreServiceInfo } from '@forumkit/sdk/core.server';
 import { notFound } from '@tanstack/react-router';
@@ -11,7 +10,7 @@ export type CoreStatus =
   | { available: false; message: string };
 
 export const getCoreStatus = createServerFn({ method: 'GET' }).handler((): Promise<CoreStatus> => {
-  if (requireAppEnvironment(Bun.env['APP_ENV']) !== 'development') {
+  if (Bun.env['APP_ENV'] !== 'development') {
     throw notFound();
   }
 

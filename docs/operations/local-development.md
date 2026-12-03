@@ -48,7 +48,7 @@ Mailpit UI is at `http://localhost:8025`; Grafana is at `http://localhost:3002`;
 | `just build` | Build web and Rust workspace |
 | `just check` | Lint, typecheck, Rust fmt/Clippy and Buf checks |
 | `just test` | Run TypeScript and Rust unit tests |
-| `just integration` | Start local PostgreSQL, migrate, and test Bun-to-Tonic gRPC |
+| `just integration` | Start local PostgreSQL, reapply role boundaries, migrate, test Bun-to-Tonic gRPC and cross-database denial |
 | `just generate` | Regenerate TypeScript Protobuf bindings and check Rust codegen |
 | `just migrate` | Run Core and Identity migrations |
 | `just logs` | Follow core profile logs |
@@ -58,7 +58,11 @@ Mailpit UI is at `http://localhost:8025`; Grafana is at `http://localhost:3002`;
 
 ## Database boundaries
 
-PostgreSQL initialization creates separate `forumkit_core` and `forumkit_identity` databases, each with app and migration roles. Core migration ownership is in `crates/database/migrations`. Identity migrations are generated from Better Auth's schema. The Core service's idle pool has a bounded maximum and no periodic ping task so an idle server does not keep a pausable database awake.
+PostgreSQL initialization creates separate `forumkit_core` and `forumkit_identity` databases, each with app and migration roles. Public database and schema privileges are revoked; `just integration` reapplies these revocations idempotently for an existing local volume and checks both cross-service database denials. Core migration ownership is in `crates/database/migrations`. Identity migrations are generated from Better Auth's schema. The Core service's idle pool has a bounded maximum and no periodic ping task so an idle server does not keep a pausable database awake.
+
+In production, both Rust SQLx and Identity require `DATABASE_TLS_CA_FILE` and verify the PostgreSQL server certificate and hostname. Development and test connections use the local configuration without TLS. Production database URLs must not include `sslmode`, `sslcert`, `sslkey` or `sslrootcert`; those options could override node-postgres's verified CA settings.
+
+`/livez` reports that the process is serving HTTP. `/readyz` reports that required startup checks and listeners completed. Readiness does not poll PostgreSQL after startup, so it remains independent of Aurora's idle pause behavior.
 
 To reset the synthetic local database, stop the stack and remove the named `postgres-data` volume. This destroys local data. No production or remote DB command is part of Justfile.
 
@@ -66,4 +70,6 @@ To reset the synthetic local database, stop the stack and remove the named `post
 
 Use Ctrl-C for foreground `just dev`; use `just down` to stop detached/test profiles. If ports conflict, update the local `.env` port values. If generated contracts differ, run `just generate` and commit the source plus generated TypeScript outputs. If the gRPC status view is unavailable, inspect Core migration and startup logs before increasing deadlines.
 
-The development status route is only served with `APP_ENV=development`; it intentionally returns not found in production. It is not a production health endpoint.
+The development status route is only served with `APP_ENV=development`; it intentionally returns not found when `APP_ENV` is unset, invalid, or production. It is not a production health endpoint.
+
+Buf compatibility checks use the fetched base branch. When that baseline contains no `.proto` files, the initial contract introduction has no previous API to compare; the check reports that case and automatically runs normally once the base branch contains contracts.

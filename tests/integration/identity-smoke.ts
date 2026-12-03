@@ -27,7 +27,8 @@ const smoke = Effect.scoped(
         stderr: 'inherit',
       }),
     );
-    yield* waitForHttp(`${baseUrl}/healthz`, 'Identity Service did not become ready');
+    yield* waitForHttp(`${baseUrl}/livez`, 'Identity Service did not become live');
+    yield* waitForHttp(`${baseUrl}/readyz`, 'Identity Service did not become ready');
     const registration = yield* Effect.tryPromise({
       try: () =>
         fetch(`${baseUrl}/api/auth/sign-up/email`, {
@@ -41,8 +42,20 @@ const smoke = Effect.scoped(
         }),
       catch: () => new Error('Identity registration security check failed'),
     });
-    if (registration.ok) {
-      return yield* Effect.fail(new Error('Public email/password registration was enabled'));
+    const body = yield* Effect.tryPromise({
+      try: () => registration.json() as Promise<unknown>,
+      catch: () => new Error('Identity registration response was not valid JSON'),
+    });
+    if (
+      registration.status !== 400 ||
+      typeof body !== 'object' ||
+      body === null ||
+      !('code' in body) ||
+      body.code !== 'EMAIL_PASSWORD_SIGN_UP_DISABLED'
+    ) {
+      return yield* Effect.fail(
+        new Error('Identity did not return the expected disabled-registration response'),
+      );
     }
     yield* Effect.sync(() =>
       console.log(

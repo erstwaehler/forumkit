@@ -30,7 +30,7 @@ The Bun BFF forwards incoming W3C `traceparent` and `tracestate` headers as gRPC
 
 `proto/` is the canonical contract source. Buf generates Rust code at Cargo build time and TypeScript gRPC clients into `packages/proto/src/gen`. Generated outputs are checked in so normal web builds do not need a separate generator install. Run `just generate` after contract changes and `just proto-breaking` against a selected baseline.
 
-The initial Core migration creates only an owned schema. Identity has separate database roles and Better Auth migrations. Solver receives no database credentials. Mailer has no database credentials and only accepts a development Mailpit transport in this foundation.
+The initial Core migration creates only an owned schema. Identity has separate database roles and Better Auth migrations. Production PostgreSQL clients require CA and hostname verification. Solver receives no database credentials. Mailer has no database credentials and only accepts a development Mailpit transport in this foundation. Core and Identity expose separate liveness and readiness routes; readiness is based on startup checks and does not poll the database.
 
 ## Repository map
 
@@ -56,4 +56,4 @@ Implemented foundation: workspace configuration, one minimal RPC per service con
 
 ## Follow-up decisions
 
-See [service boundaries](service-boundaries.md), [AWS target](aws-target.md), and ADRs 001–008. Pending decisions are explicitly marked Proposed; no ADR has been accepted by this foundation change.
+See [service boundaries](service-boundaries.md), [AWS target](aws-target.md), and ADRs 001–009. ADR 0009 records the accepted Bun and Effect conventions for TypeScript. Other unsettled architecture choices remain marked Proposed.

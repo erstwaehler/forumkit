@@ -1,7 +1,7 @@
 import { requireAppEnvironment } from '@forumkit/config/runtime';
 import { Effect } from 'effect';
-import { Pool } from 'pg';
 import { createAuth } from './auth';
+import { createIdentityPool } from './database';
 
 const shutdownSignal = Effect.callback<void>((resume) => {
   const stop = () => resume(Effect.void);
@@ -25,16 +25,7 @@ const service = Effect.scoped(
     }
 
     const pool = yield* Effect.acquireRelease(
-      Effect.sync(
-        () =>
-          new Pool({
-            connectionString,
-            max: 4,
-            idleTimeoutMillis: 30_000,
-            connectionTimeoutMillis: 5_000,
-            options: '-c search_path=identity',
-          }),
-      ),
+      createIdentityPool(connectionString, environment, 4),
       (database) =>
         Effect.tryPromise({
           try: () => database.end(),
@@ -49,6 +40,7 @@ const service = Effect.scoped(
       try: () => createAuth(pool),
       catch: () => new Error('Identity authentication configuration is invalid'),
     });
+    let ready = false;
     const server = yield* Effect.acquireRelease(
       Effect.sync(() =>
         Bun.serve({
@@ -56,9 +48,15 @@ const service = Effect.scoped(
           port: Number(Bun.env['IDENTITY_HTTP_PORT'] ?? 3001),
           fetch(request) {
             const url = new URL(request.url);
-            if (url.pathname === '/healthz') {
+            if (url.pathname === '/livez') {
               return new Response('ok', {
                 status: 200,
+                headers: { 'cache-control': 'no-store' },
+              });
+            }
+            if (url.pathname === '/readyz') {
+              return new Response(ready ? 'ok' : 'not ready', {
+                status: ready ? 200 : 503,
                 headers: { 'cache-control': 'no-store' },
               });
             }
@@ -77,9 +75,17 @@ const service = Effect.scoped(
           },
         }),
       ),
-      (httpServer) => Effect.sync(() => httpServer.stop(true)),
+      (httpServer) =>
+        Effect.tryPromise({
+          try: async () => {
+            ready = false;
+            await httpServer.stop();
+          },
+          catch: () => new Error('Identity HTTP server shutdown failed'),
+        }).pipe(Effect.ignore),
     );
 
+    ready = true;
     yield* Effect.sync(() =>
       console.info(
         JSON.stringify({
@@ -91,6 +97,7 @@ const service = Effect.scoped(
       ),
     );
     yield* shutdownSignal;
+    ready = false;
     yield* Effect.sync(() => console.info(JSON.stringify({ event: 'identity.stopped' })));
   }),
 );

@@ -24,11 +24,13 @@ sequenceDiagram
   C->>M: email job (planned)
 ```
 
-Core, Identity, Solver and Mailer are separate processes and package boundaries. They do not share database roles. The Core DB uses a runtime role with CRUD rights only on its schema and a separate migration role. Identity uses its own database and app/migration roles. No database or database URL is configured for Solver or Mailer.
+Core, Identity, Solver and Mailer are separate processes and package boundaries. They do not share database roles. The Core DB uses a runtime role with CRUD rights only on its schema and a separate migration role. Identity uses its own database and app/migration roles. PostgreSQL `PUBLIC` privileges are revoked on both service databases and their schemas. Integration smoke checks assert that the Identity app role cannot connect to Core and the Core app role cannot connect to Identity. No database or database URL is configured for Solver or Mailer.
 
 The BFF must authenticate the browser session and pass a verifiable caller identity or service assertion. Each service must enforce its own authorization and validate the assertion; network reachability or a trusted BFF is not authorization. The current service-information RPCs are intentionally unauthenticated development diagnostics and must not be used as product authorization.
 
-Local Compose has one private service network and only publishes PostgreSQL, Traefik, Mailpit UI and optional monitoring to loopback. The Rust gRPC ports are internal. In production, Core requires mutual TLS certificate, key and client CA files; deployment identity issuance, rotation and per-RPC authorization are still open work. Identity's HTTP endpoint must sit behind a reviewed TLS ingress, use secure cookies, and trust forwarded headers only from that ingress.
+Local Compose has one private service network and only publishes PostgreSQL, Traefik, Mailpit UI and optional monitoring to loopback. The Rust gRPC ports are internal. In production, Core requires mutual TLS certificate, key and client CA files. Identity and Core production PostgreSQL connections require `DATABASE_TLS_CA_FILE`, CA verification and hostname verification. Deployment identity issuance, rotation and per-RPC authorization are still open work. Identity's HTTP endpoint must sit behind a reviewed TLS ingress, use secure cookies, and trust forwarded headers only from that ingress.
+
+Core and Identity expose separate `/livez` and `/readyz` HTTP routes for internal orchestration. Readiness is established after the initial database startup check and listener binding. It is not a periodic database probe; loss of a database connection is handled by application requests, so health checks do not keep Aurora Serverless awake.
 
 ## Contract rules
 

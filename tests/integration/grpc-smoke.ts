@@ -1,5 +1,5 @@
 import { Effect } from 'effect';
-import { getCoreServiceInfo } from '../../packages/sdk/src/core.server';
+import { closeCoreServiceClients, getCoreServiceInfo } from '../../packages/sdk/src/core.server';
 import { acquireProcess, setBunEnvironment, waitForHttp } from './runtime';
 
 const databaseUrl = Bun.env['CORE_DATABASE_URL'];
@@ -9,7 +9,7 @@ if (!databaseUrl) {
 
 const root = `${import.meta.dir}/../..`;
 const grpcAddress = '127.0.0.1:50071';
-const healthUrl = 'http://127.0.0.1:50072/healthz';
+const healthUrl = 'http://127.0.0.1:50072/readyz';
 
 const smoke = Effect.scoped(
   Effect.gen(function* () {
@@ -28,13 +28,17 @@ const smoke = Effect.scoped(
       }),
     );
     yield* waitForHttp(healthUrl, 'Core Service did not become ready on the local test port');
+    yield* waitForHttp('http://127.0.0.1:50072/livez', 'Core Service did not become live');
     yield* setBunEnvironment({ APP_ENV: 'test', CORE_GRPC_URL: grpcAddress });
+    yield* Effect.addFinalizer(() => closeCoreServiceClients().pipe(Effect.ignore));
 
     const service = yield* getCoreServiceInfo();
+    const reusedChannelService = yield* getCoreServiceInfo();
     if (
       service.serviceName !== 'forumkit-core' ||
       service.version !== '0.1.0' ||
-      service.environment !== 'test'
+      service.environment !== 'test' ||
+      reusedChannelService.serviceName !== service.serviceName
     ) {
       return yield* Effect.fail(new Error('Core returned unexpected service information'));
     }

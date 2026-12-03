@@ -12,10 +12,14 @@ SELECT format('CREATE ROLE forumkit_identity_app LOGIN PASSWORD %L', :'identity_
 SELECT format('CREATE ROLE forumkit_identity_migrator LOGIN PASSWORD %L', :'identity_migration_password') \gexec
 SELECT format('CREATE DATABASE forumkit_core OWNER forumkit_core_migrator') \gexec
 SELECT format('CREATE DATABASE forumkit_identity OWNER forumkit_identity_migrator') \gexec
+REVOKE ALL ON DATABASE forumkit_core FROM PUBLIC;
+REVOKE ALL ON DATABASE forumkit_identity FROM PUBLIC;
 SQL
 
 psql --set=ON_ERROR_STOP=1 --username "$POSTGRES_USER" --dbname forumkit_core <<'SQL'
+REVOKE ALL ON SCHEMA public FROM PUBLIC;
 CREATE SCHEMA core AUTHORIZATION forumkit_core_migrator;
+REVOKE ALL ON SCHEMA core FROM PUBLIC;
 GRANT CONNECT ON DATABASE forumkit_core TO forumkit_core_app;
 GRANT USAGE ON SCHEMA core TO forumkit_core_app;
 ALTER DEFAULT PRIVILEGES FOR ROLE forumkit_core_migrator IN SCHEMA core
@@ -25,7 +29,9 @@ ALTER DEFAULT PRIVILEGES FOR ROLE forumkit_core_migrator IN SCHEMA core
 SQL
 
 psql --set=ON_ERROR_STOP=1 --username "$POSTGRES_USER" --dbname forumkit_identity <<'SQL'
+REVOKE ALL ON SCHEMA public FROM PUBLIC;
 CREATE SCHEMA identity AUTHORIZATION forumkit_identity_migrator;
+REVOKE ALL ON SCHEMA identity FROM PUBLIC;
 GRANT CONNECT ON DATABASE forumkit_identity TO forumkit_identity_app;
 GRANT USAGE ON SCHEMA identity TO forumkit_identity_app;
 ALTER DEFAULT PRIVILEGES FOR ROLE forumkit_identity_migrator IN SCHEMA identity

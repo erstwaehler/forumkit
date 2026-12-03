@@ -1,8 +1,8 @@
 import { requireAppEnvironment } from '@forumkit/config/runtime';
 import { getMigrations } from 'better-auth/db/migration';
 import { Effect } from 'effect';
-import { Pool } from 'pg';
 import { createAuth } from './auth';
+import { createIdentityPool } from './database';
 
 const migration = Effect.scoped(
   Effect.gen(function* () {
@@ -16,15 +16,7 @@ const migration = Effect.scoped(
     }
 
     const pool = yield* Effect.acquireRelease(
-      Effect.sync(
-        () =>
-          new Pool({
-            connectionString,
-            max: 1,
-            idleTimeoutMillis: 30_000,
-            options: '-c search_path=identity',
-          }),
-      ),
+      createIdentityPool(connectionString, environment, 1),
       (database) =>
         Effect.tryPromise({
           try: () => database.end(),

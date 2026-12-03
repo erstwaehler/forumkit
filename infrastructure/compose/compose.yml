@@ -18,7 +18,7 @@ services:
       - postgres-data:/var/lib/postgresql/data
       - ./postgres/init:/docker-entrypoint-initdb.d:ro,Z
     healthcheck:
-      test: [CMD-SHELL, "i=0; until pg_isready -U forumkit_admin -d postgres >/dev/null 2>&1; do i=$$((i + 1)); [ \"$$i\" -ge 60 ] && exit 1; sleep 1; done"]
+      test: [CMD-SHELL, "i=0; until pg_isready -h 127.0.0.1 -U forumkit_admin -d postgres >/dev/null 2>&1; do i=$$((i + 1)); [ \"$$i\" -ge 60 ] && exit 1; sleep 1; done"]
       interval: 30s
       timeout: 65s
       start_period: 30s
@@ -108,7 +108,7 @@ services:
       identity-migrate:
         condition: service_completed_successfully
     healthcheck:
-      test: [CMD, bun, -e, "let ready = false; for (let attempt = 0; attempt < 60 && !ready; attempt += 1) { const response = await fetch('http://127.0.0.1:3001/healthz').catch(() => undefined); ready = response?.ok ?? false; if (!ready) await Bun.sleep(1000); } if (!ready) throw new Error('not ready');"]
+      test: [CMD, bun, -e, "let ready = false; for (let attempt = 0; attempt < 60 && !ready; attempt += 1) { const response = await fetch('http://127.0.0.1:3001/readyz').catch(() => undefined); ready = response?.ok ?? false; if (!ready) await Bun.sleep(1000); } if (!ready) throw new Error('not ready');"]
       interval: 30s
       timeout: 65s
       start_period: 30s

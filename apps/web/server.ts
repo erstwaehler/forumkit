@@ -1,3 +1,4 @@
+import { closeCoreServiceClients } from '@forumkit/sdk/core.server';
 import { Effect } from 'effect';
 import serverEntry from './dist/server/server.js';
 
@@ -16,11 +17,15 @@ Effect.runSync(
 for (const signal of ['SIGINT', 'SIGTERM'] as const) {
   process.once(signal, () => {
     const shutdown = Effect.gen(function* () {
-      yield* Effect.sync(() => server.stop(true));
+      yield* Effect.tryPromise({
+        try: () => server.stop(),
+        catch: () => new Error('Web server shutdown failed'),
+      });
+      yield* closeCoreServiceClients();
     });
     void Effect.runPromise(shutdown).catch(() => {
       console.error(JSON.stringify({ event: 'web.shutdown.failed' }));
-      throw new Error('Web shutdown failed');
+      process.exitCode = 1;
     });
   });
 }

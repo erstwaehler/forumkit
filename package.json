@@ -17,7 +17,7 @@
     "test": "turbo run test",
     "proto:lint": "buf lint",
     "proto:generate": "buf generate",
-    "proto:breaking": "buf breaking --against .git#branch=main",
+    "proto:breaking": "bash scripts/check-proto-compatibility.sh",
     "proto:check-generated": "bun scripts/check-generated.ts",
     "grpc:smoke": "bun tests/integration/grpc-smoke.ts",
     "web:production-smoke": "bun tests/integration/web-production-smoke.ts",

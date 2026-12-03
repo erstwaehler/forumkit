@@ -1,4 +1,11 @@
-use std::{env, fs, io, net::SocketAddr};
+use std::{
+    env, fs, io,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 
 use axum::{Router, http::StatusCode, response::IntoResponse, routing::get};
 use forumkit_core::CoreServiceImpl;
@@ -9,10 +16,11 @@ use forumkit_proto::core::v1::core_service_server::CoreServiceServer;
 use prometheus::{Encoder, TextEncoder};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    net::TcpStream,
+    net::{TcpListener, TcpStream},
     sync::watch,
     task::JoinHandle,
 };
+use tokio_stream::wrappers::TcpListenerStream;
 use tonic::transport::{Certificate, Identity, Server, ServerTlsConfig};
 use tonic_health::server::health_reporter;
 use tracing::info;
@@ -52,16 +60,36 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         .parse()?;
     let tls = production_tls(&app_env)?;
 
+    let grpc_listener = TcpListener::bind(grpc_addr).await?;
+    let grpc_addr = grpc_listener.local_addr()?;
+    let http_listener = TcpListener::bind(http_addr).await?;
+    let http_addr = http_listener.local_addr()?;
+
     let (reporter, health_service) = health_reporter();
     reporter
         .set_serving::<CoreServiceServer<CoreServiceImpl>>()
         .await;
+    let ready = Arc::new(AtomicBool::new(true));
+    let http_ready = Arc::clone(&ready);
     let core_service = CoreServiceServer::new(CoreServiceImpl::new(app_env.to_string()))
         .max_decoding_message_size(64 * 1024)
         .max_encoding_message_size(64 * 1024);
 
     let app = Router::new()
-        .route("/healthz", get(|| async { (StatusCode::OK, "ok") }))
+        .route("/livez", get(|| async { (StatusCode::OK, "ok") }))
+        .route(
+            "/readyz",
+            get(move || {
+                let ready = Arc::clone(&http_ready);
+                async move {
+                    if ready.load(Ordering::Acquire) {
+                        (StatusCode::OK, "ok")
+                    } else {
+                        (StatusCode::SERVICE_UNAVAILABLE, "not ready")
+                    }
+                }
+            }),
+        )
         .route("/metrics", get(render_metrics));
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -78,11 +106,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             .concurrency_limit_per_connection(64)
             .add_service(health_service)
             .add_service(core_service)
-            .serve_with_shutdown(grpc_addr, wait_for_shutdown(grpc_shutdown_rx))
+            .serve_with_incoming_shutdown(
+                TcpListenerStream::new(grpc_listener),
+                wait_for_shutdown(grpc_shutdown_rx),
+            )
             .await
     });
     let mut http_task = tokio::spawn(async move {
-        axum::serve(tokio::net::TcpListener::bind(http_addr).await?, app)
+        axum::serve(http_listener, app)
             .with_graceful_shutdown(wait_for_shutdown(shutdown_rx))
             .await
     });
@@ -110,6 +141,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         }
     }
 
+    ready.store(false, Ordering::Release);
     reporter
         .set_not_serving::<CoreServiceServer<CoreServiceImpl>>()
         .await;
@@ -202,9 +234,11 @@ where
 }
 
 async fn healthcheck() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let mut stream = TcpStream::connect("127.0.0.1:7070").await?;
+    let configured_bind = env::var("CORE_HTTP_BIND").unwrap_or_else(|_| "0.0.0.0:7070".to_owned());
+    let target = healthcheck_target(&configured_bind)?;
+    let mut stream = TcpStream::connect(target).await?;
     stream
-        .write_all(b"GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .write_all(b"GET /readyz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
         .await?;
     let mut response = Vec::new();
     stream.read_to_end(&mut response).await?;
@@ -212,5 +246,32 @@ async fn healthcheck() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         Ok(())
     } else {
         Err("Core health endpoint did not return HTTP 200".into())
+    }
+}
+
+fn healthcheck_target(configured_bind: &str) -> Result<SocketAddr, std::net::AddrParseError> {
+    let bind: SocketAddr = configured_bind.parse()?;
+    let address = match bind.ip() {
+        IpAddr::V4(address) if address.is_unspecified() => IpAddr::V4(Ipv4Addr::LOCALHOST),
+        IpAddr::V6(address) if address.is_unspecified() => IpAddr::V6(Ipv6Addr::LOCALHOST),
+        address => address,
+    };
+    Ok(SocketAddr::new(address, bind.port()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::healthcheck_target;
+
+    #[test]
+    fn healthcheck_uses_the_configured_port_and_a_loopback_for_wildcard_binds() {
+        assert_eq!(
+            healthcheck_target("0.0.0.0:7171").unwrap().to_string(),
+            "127.0.0.1:7171"
+        );
+        assert_eq!(
+            healthcheck_target("127.0.0.1:7172").unwrap().to_string(),
+            "127.0.0.1:7172"
+        );
     }
 }

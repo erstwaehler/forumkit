@@ -19,6 +19,7 @@
     "start": "bun dist/server.js",
     "migrate": "bun dist/migrate.js",
     "migrate:dev": "bun src/migrate.ts",
+    "database-boundaries:smoke": "bun src/database-boundaries-smoke.ts",
     "check": "bun run typecheck",
     "typecheck": "tsc --noEmit -p tsconfig.json",
     "build": "bun build src/server.ts src/migrate.ts --target=bun --outdir=dist",

@@ -9,7 +9,7 @@ Core and Identity need durable relational state. A shared database credential wo
 
 ## Proposal
 
-Use PostgreSQL locally and target Aurora Serverless PostgreSQL compatibility in AWS. Give Core and Identity separate databases and distinct runtime/migration credentials. Introduce schemas only as their service owns useful persisted data. Solver and Mailer do not receive general database access.
+Use PostgreSQL locally and target Aurora Serverless PostgreSQL compatibility in AWS. Give Core and Identity separate databases and distinct runtime/migration credentials. Revoke unnecessary `PUBLIC` privileges on service databases and schemas. Production connections must use TLS with a configured trusted CA and full hostname verification. Introduce schemas only as their service owns useful persisted data. Solver and Mailer do not receive general database access.
 
 ## Consequences
 

@@ -6,6 +6,7 @@ import { W3CTraceContextPropagator } from '@opentelemetry/core';
 import { Effect } from 'effect';
 
 let propagationInitialized = false;
+const clients = new Map<string, { client: Promise<CoreV1.CoreServiceClient> }>();
 
 function initializePropagation(): void {
   if (propagationInitialized) return;
@@ -48,6 +49,60 @@ export interface TraceContextHeaders {
   tracestate?: string;
 }
 
+function clientKey(endpoint: string): string {
+  return [
+    endpoint,
+    Bun.env['APP_ENV'] ?? '',
+    Bun.env['CORE_GRPC_CA_CERT'] ?? '',
+    Bun.env['CORE_GRPC_CLIENT_CERT'] ?? '',
+    Bun.env['CORE_GRPC_CLIENT_KEY'] ?? '',
+  ].join('\u0000');
+}
+
+function getClient(endpoint: string): Effect.Effect<CoreV1.CoreServiceClient, Error> {
+  return Effect.tryPromise({
+    try: async () => {
+      const key = clientKey(endpoint);
+      let entry = clients.get(key);
+      if (!entry) {
+        const client = Effect.runPromise(
+          Effect.map(
+            productionCredentials(),
+            (channelCredentials) =>
+              new CoreV1.CoreServiceClient(endpoint, channelCredentials, {
+                'grpc.max_receive_message_length': 64 * 1024,
+                'grpc.max_send_message_length': 64 * 1024,
+              }),
+          ),
+        );
+        entry = { client };
+        clients.set(key, entry);
+        void client.catch(() => {
+          if (clients.get(key) === entry) clients.delete(key);
+        });
+      }
+      return entry.client;
+    },
+    catch: () => new Error('Core Service client initialization failed'),
+  });
+}
+
+export function closeCoreServiceClients(): Effect.Effect<void, Error> {
+  return Effect.tryPromise({
+    try: async () => {
+      const entries = Array.from(clients.values());
+      clients.clear();
+      await Promise.all(
+        entries.map(async (entry) => {
+          const client = await entry.client.catch(() => undefined);
+          client?.close();
+        }),
+      );
+    },
+    catch: () => new Error('Core Service client shutdown failed'),
+  });
+}
+
 export function getCoreServiceInfo(
   traceContext: TraceContextHeaders = {},
 ): Effect.Effect<CoreV1.GetServiceInfoResponse, Error> {
@@ -57,7 +112,6 @@ export function getCoreServiceInfo(
       return yield* Effect.fail(new Error('CORE_GRPC_URL must be set'));
     }
 
-    const channelCredentials = yield* productionCredentials();
     initializePropagation();
     const carrier: Record<string, string> = {};
     if (traceContext.traceparent) carrier['traceparent'] = traceContext.traceparent;
@@ -68,10 +122,7 @@ export function getCoreServiceInfo(
       set: (target, key, value) => target.set(key, value),
     });
 
-    const client = new CoreV1.CoreServiceClient(endpoint, channelCredentials, {
-      'grpc.max_receive_message_length': 64 * 1024,
-      'grpc.max_send_message_length': 64 * 1024,
-    });
+    const client = yield* getClient(endpoint);
     return yield* Effect.tryPromise({
       try: () =>
         new Promise<CoreV1.GetServiceInfoResponse>((resolve, reject) => {
@@ -86,6 +137,6 @@ export function getCoreServiceInfo(
           );
         }),
       catch: () => new Error('Core Service unavailable'),
-    }).pipe(Effect.ensuring(Effect.sync(() => client.close())));
+    });
   });
 }
