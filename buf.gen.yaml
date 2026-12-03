@@ -1,0 +1,12 @@
+version: v2
+inputs:
+  - directory: proto
+plugins:
+  - local: protoc-gen-ts_proto
+    out: packages/proto/src/gen
+    opt:
+      - outputServices=grpc-js
+      - esModuleInterop=true
+      - importSuffix=.js
+      - forceLong=string
+      - useOptionals=messages

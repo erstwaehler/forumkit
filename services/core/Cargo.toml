@@ -1,0 +1,20 @@
+[package]
+name = "forumkit-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+axum.workspace = true
+forumkit-database = { path = "../../crates/database" }
+forumkit-proto = { path = "../../crates/proto" }
+forumkit-telemetry = { path = "../../crates/telemetry" }
+http.workspace = true
+opentelemetry.workspace = true
+prometheus.workspace = true
+tokio.workspace = true
+tonic.workspace = true
+tonic-health.workspace = true
+tracing.workspace = true
+tracing-opentelemetry.workspace = true

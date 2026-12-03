@@ -1,0 +1,15 @@
+[package]
+name = "forumkit-mailer"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+forumkit-proto = { path = "../../crates/proto" }
+forumkit-telemetry = { path = "../../crates/telemetry" }
+lettre.workspace = true
+tokio.workspace = true
+tonic.workspace = true
+tonic-health.workspace = true
+tracing.workspace = true

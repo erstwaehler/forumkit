@@ -1,0 +1,11 @@
+{
+  "extends": "./packages/config/tsconfig.base.json",
+  "files": [],
+  "references": [
+    { "path": "./apps/web" },
+    { "path": "./services/identity" },
+    { "path": "./packages/proto" },
+    { "path": "./packages/sdk" },
+    { "path": "./packages/ui" }
+  ]
+}

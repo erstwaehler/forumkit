@@ -1,0 +1,38 @@
+syntax = "proto3";
+
+package forumkit.solver.v1;
+
+service SolverService {
+  rpc GetServiceInfo(GetServiceInfoRequest) returns (GetServiceInfoResponse);
+  rpc Solve(SolveRequest) returns (SolveResponse);
+}
+
+message GetServiceInfoRequest {}
+
+message GetServiceInfoResponse {
+  string service_name = 1;
+  string version = 2;
+  string environment = 3;
+}
+
+// Input contains pseudonyms and opaque discussion identifiers only.
+message SolveRequest {
+  string job_id = 1;
+  repeated ParticipantPreferences participants = 2;
+  repeated string discussion_ids = 3;
+}
+
+message ParticipantPreferences {
+  string participant_pseudonym = 1;
+  repeated string preferred_discussion_ids = 2;
+}
+
+message SolveResponse {
+  string job_id = 1;
+  repeated Assignment assignments = 2;
+}
+
+message Assignment {
+  string participant_pseudonym = 1;
+  string discussion_id = 2;
+}

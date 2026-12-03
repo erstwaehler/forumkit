@@ -1,0 +1,15 @@
+[package]
+name = "forumkit-solver"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+forumkit-allocation = { path = "../../crates/allocation" }
+forumkit-proto = { path = "../../crates/proto" }
+forumkit-telemetry = { path = "../../crates/telemetry" }
+tokio.workspace = true
+tonic.workspace = true
+tonic-health.workspace = true
+tracing.workspace = true
