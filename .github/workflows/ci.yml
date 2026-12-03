@@ -23,6 +23,7 @@ jobs:
           persist-credentials: false
 
       - name: Fetch the Protobuf compatibility baseline
+        if: github.ref != 'refs/heads/main'
         run: git fetch --no-tags origin +refs/heads/main:refs/heads/main
 
       - name: Set up Bun
