@@ -115,6 +115,8 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
+      database-bootstrap:
+        condition: service_completed_successfully
     networks: [private]
     healthcheck:
       disable: true
