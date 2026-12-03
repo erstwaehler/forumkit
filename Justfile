@@ -41,7 +41,8 @@ test:
     cargo test --workspace --locked
 
 integration:
-    scripts/compose.sh -f infrastructure/compose/compose.yml --profile core up --detach postgres
+    scripts/compose.sh -f infrastructure/compose/compose.yml --profile core run --rm database-bootstrap
+    scripts/compose.sh -f infrastructure/compose/compose.yml --profile core run --rm database-bootstrap
     scripts/apply-postgres-boundaries.sh
     bun run --cwd services/identity build
     CORE_MIGRATION_DATABASE_URL=postgres://forumkit_core_migrator:${CORE_MIGRATION_DB_PASSWORD}@127.0.0.1:${POSTGRES_PORT:-5432}/forumkit_core APP_ENV=test cargo run --locked -p forumkit-core -- migrate
@@ -59,6 +60,7 @@ proto-breaking:
     bun run proto:breaking
 
 migrate:
+    scripts/compose.sh -f infrastructure/compose/compose.yml --profile core run --rm database-bootstrap
     scripts/compose.sh -f infrastructure/compose/compose.yml --profile core run --rm core-migrate
     scripts/compose.sh -f infrastructure/compose/compose.yml --profile core run --rm identity-migrate
 

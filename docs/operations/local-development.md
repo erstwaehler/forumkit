@@ -19,7 +19,7 @@ just setup
 just dev
 ```
 
-`just setup` copies `.env.example` to ignored `.env` if needed, installs Bun dependencies from `bun.lock`, and fetches Cargo dependencies from `Cargo.lock`. The compose stack includes PostgreSQL, Core and Identity migrations, Core, Identity, the TanStack web app and Traefik. Open `http://forumkit.localhost:8080`; the development status screen makes a real native gRPC `GetServiceInfo` call and shows a bounded unavailable message if Core cannot be reached.
+`just setup` copies `.env.example` to ignored `.env` if needed, installs Bun dependencies from `bun.lock`, and fetches Cargo dependencies from `Cargo.lock`. The Compose stack includes PostgreSQL, a repeatable database-bootstrap job, Core and Identity migrations, Core, Identity, the TanStack web app and Traefik. Both migrations wait for PostgreSQL readiness and successful bootstrap completion. Open `http://forumkit.localhost:8080`; the development status screen makes a real native gRPC `GetServiceInfo` call and shows a bounded unavailable message if Core cannot be reached.
 
 The local database listens only on `127.0.0.1:5432`. Web traffic enters through `127.0.0.1:8080`. Internal gRPC ports are not published. Example passwords are fixed placeholders for a local-only environment; do not reuse them outside that stack.
 
@@ -58,7 +58,7 @@ Mailpit UI is at `http://localhost:8025`; Grafana is at `http://localhost:3002`;
 
 ## Database boundaries
 
-PostgreSQL initialization creates separate `forumkit_core` and `forumkit_identity` databases, each with app and migration roles. Public database and schema privileges are revoked; `just integration` reapplies these revocations idempotently for an existing local volume and checks both cross-service database denials. Core migration ownership is in `crates/database/migrations`. Identity migrations are generated from Better Auth's schema. The Core service's idle pool has a bounded maximum and no periodic ping task so an idle server does not keep a pausable database awake.
+The `database-bootstrap` job reconciles separate `forumkit_core` and `forumkit_identity` databases, app and migration roles, schema ownership, and least-privilege grants. It is safe to rerun after an interrupted bootstrap and runs before either migration job. `just integration` runs it twice against the existing local volume, reapplies the database boundary revocations, and checks both cross-service database denials. If bootstrap fails, inspect its logs and rerun `just migrate`; removing `postgres-data` is a destructive last resort. Core migration ownership is in `crates/database/migrations`. Identity migrations are generated from Better Auth's schema. The Core service's idle pool has a bounded maximum and no periodic ping task so an idle server does not keep a pausable database awake.
 
 In production, both Rust SQLx and Identity require `DATABASE_TLS_CA_FILE` and verify the PostgreSQL server certificate and hostname. Development and test connections use the local configuration without TLS. Production database URLs must not include `sslmode`, `sslcert`, `sslkey` or `sslrootcert`; those options could override node-postgres's verified CA settings.
 

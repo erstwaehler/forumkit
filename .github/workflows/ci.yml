@@ -124,38 +124,40 @@ jobs:
       - name: Build Identity service
         run: bun run --cwd services/identity build
 
-      - name: Create isolated test databases and roles
-        env:
-          POSTGRES_PASSWORD: forumkit-ci-postgres-password
+      - name: Seed an interrupted database bootstrap
         run: |
           docker exec -i "${{ job.services.postgres.id }}" psql -v ON_ERROR_STOP=1 -U postgres -d postgres <<'SQL'
-          CREATE ROLE forumkit_core_migrator LOGIN PASSWORD 'forumkit-ci-core-migrate';
-          CREATE ROLE forumkit_core_app LOGIN PASSWORD 'forumkit-ci-core-app';
-          CREATE ROLE forumkit_identity_migrator LOGIN PASSWORD 'forumkit-ci-identity-migrate';
-          CREATE ROLE forumkit_identity_app LOGIN PASSWORD 'forumkit-ci-identity-app';
+          CREATE ROLE forumkit_core_migrator LOGIN PASSWORD 'interrupted-bootstrap-test';
+          CREATE ROLE forumkit_core_app LOGIN PASSWORD 'interrupted-bootstrap-test';
+          CREATE ROLE forumkit_identity_migrator LOGIN PASSWORD 'interrupted-bootstrap-test';
+          CREATE ROLE forumkit_identity_app LOGIN PASSWORD 'interrupted-bootstrap-test';
           CREATE DATABASE forumkit_core OWNER forumkit_core_migrator;
           CREATE DATABASE forumkit_identity OWNER forumkit_identity_migrator;
-          REVOKE ALL ON DATABASE forumkit_core FROM PUBLIC;
-          REVOKE ALL ON DATABASE forumkit_identity FROM PUBLIC;
           SQL
-          docker exec -i "${{ job.services.postgres.id }}" psql -v ON_ERROR_STOP=1 -U postgres -d forumkit_core <<'SQL'
-          REVOKE ALL ON SCHEMA public FROM PUBLIC;
-          CREATE SCHEMA core AUTHORIZATION forumkit_core_migrator;
-          REVOKE ALL ON SCHEMA core FROM PUBLIC;
-          GRANT CONNECT ON DATABASE forumkit_core TO forumkit_core_app;
-          GRANT USAGE ON SCHEMA core TO forumkit_core_app;
-          ALTER DEFAULT PRIVILEGES FOR ROLE forumkit_core_migrator IN SCHEMA core GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO forumkit_core_app;
-          ALTER DEFAULT PRIVILEGES FOR ROLE forumkit_core_migrator IN SCHEMA core GRANT USAGE, SELECT, UPDATE ON SEQUENCES TO forumkit_core_app;
-          SQL
-          docker exec -i "${{ job.services.postgres.id }}" psql -v ON_ERROR_STOP=1 -U postgres -d forumkit_identity <<'SQL'
-          REVOKE ALL ON SCHEMA public FROM PUBLIC;
-          CREATE SCHEMA identity AUTHORIZATION forumkit_identity_migrator;
-          REVOKE ALL ON SCHEMA identity FROM PUBLIC;
-          GRANT CONNECT ON DATABASE forumkit_identity TO forumkit_identity_app;
-          GRANT USAGE ON SCHEMA identity TO forumkit_identity_app;
-          ALTER DEFAULT PRIVILEGES FOR ROLE forumkit_identity_migrator IN SCHEMA identity GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO forumkit_identity_app;
-          ALTER DEFAULT PRIVILEGES FOR ROLE forumkit_identity_migrator IN SCHEMA identity GRANT USAGE, SELECT, UPDATE ON SEQUENCES TO forumkit_identity_app;
-          SQL
+
+      - name: Bootstrap and verify isolated database setup is repeatable
+        env:
+          PGHOST: 127.0.0.1
+          PGPORT: "5432"
+          PGUSER: postgres
+          PGDATABASE: postgres
+          PGPASSWORD: forumkit-ci-postgres-password
+          CORE_APP_DB_PASSWORD: forumkit-ci-core-app
+          CORE_MIGRATION_DB_PASSWORD: forumkit-ci-core-migrate
+          IDENTITY_APP_DB_PASSWORD: forumkit-ci-identity-app
+          IDENTITY_MIGRATION_DB_PASSWORD: forumkit-ci-identity-migrate
+        run: |
+          docker cp infrastructure/compose/postgres/init/001-roles.sh "${{ job.services.postgres.id }}:/tmp/forumkit-database-bootstrap.sh"
+          for attempt in 1 2; do
+            docker exec \
+              --env "PGHOST=$PGHOST" --env "PGPORT=$PGPORT" \
+              --env "PGUSER=$PGUSER" --env "PGDATABASE=$PGDATABASE" --env "PGPASSWORD=$PGPASSWORD" \
+              --env "CORE_APP_DB_PASSWORD=$CORE_APP_DB_PASSWORD" \
+              --env "CORE_MIGRATION_DB_PASSWORD=$CORE_MIGRATION_DB_PASSWORD" \
+              --env "IDENTITY_APP_DB_PASSWORD=$IDENTITY_APP_DB_PASSWORD" \
+              --env "IDENTITY_MIGRATION_DB_PASSWORD=$IDENTITY_MIGRATION_DB_PASSWORD" \
+              "${{ job.services.postgres.id }}" sh /tmp/forumkit-database-bootstrap.sh
+          done
 
       - name: Run Core migration
         run: cargo run --locked -p forumkit-core -- migrate

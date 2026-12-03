@@ -16,7 +16,6 @@ services:
       - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
     volumes:
       - postgres-data:/var/lib/postgresql/data
-      - ./postgres/init:/docker-entrypoint-initdb.d:ro,Z
     healthcheck:
       test: [CMD-SHELL, "i=0; until pg_isready -h 127.0.0.1 -U forumkit_admin -d postgres >/dev/null 2>&1; do i=$$((i + 1)); [ \"$$i\" -ge 60 ] && exit 1; sleep 1; done"]
       interval: 30s
@@ -24,6 +23,34 @@ services:
       start_period: 30s
       retries: 3
     networks: [private]
+    restart: "no"
+
+  database-bootstrap:
+    image: postgres:17.7-alpine
+    profiles: [core]
+    command: [/bin/sh, /bootstrap/001-roles.sh]
+    environment:
+      PGHOST: postgres
+      PGPORT: 5432
+      PGUSER: forumkit_admin
+      PGDATABASE: postgres
+      PGPASSWORD: ${POSTGRES_ADMIN_PASSWORD:?run just setup first}
+      CORE_APP_DB_PASSWORD: ${CORE_APP_DB_PASSWORD:?run just setup first}
+      CORE_MIGRATION_DB_PASSWORD: ${CORE_MIGRATION_DB_PASSWORD:?run just setup first}
+      IDENTITY_APP_DB_PASSWORD: ${IDENTITY_APP_DB_PASSWORD:?run just setup first}
+      IDENTITY_MIGRATION_DB_PASSWORD: ${IDENTITY_MIGRATION_DB_PASSWORD:?run just setup first}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    volumes:
+      - ./postgres/init:/bootstrap:ro,Z
+    networks: [private]
+    healthcheck:
+      disable: true
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
     restart: "no"
 
   core-migrate:
@@ -36,6 +63,8 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
+      database-bootstrap:
+        condition: service_completed_successfully
     networks: [private]
     healthcheck:
       disable: true
@@ -56,6 +85,8 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
+      database-bootstrap:
+        condition: service_completed_successfully
       core-migrate:
         condition: service_completed_successfully
     healthcheck:
