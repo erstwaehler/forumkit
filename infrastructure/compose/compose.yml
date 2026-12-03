@@ -188,7 +188,7 @@ services:
     profiles: [email]
     ports:
       - "127.0.0.1:8025:8025"
-    networks: [private]
+    networks: [mailer-private]
     read_only: true
     tmpfs: [/tmp]
     cap_drop: [ALL]
@@ -206,7 +206,7 @@ services:
       EMAIL_SINK_PORT: 1025
       MAILER_GRPC_BIND: 0.0.0.0:50053
     depends_on: [mailpit]
-    networks: [private]
+    networks: [mailer-private]
     read_only: true
     tmpfs: [/tmp]
     cap_drop: [ALL]
@@ -256,5 +256,9 @@ volumes:
 networks:
   private:
     name: forumkit-private
+    driver: bridge
+    internal: true
+  mailer-private:
+    name: forumkit-mailer-private
     driver: bridge
     internal: true

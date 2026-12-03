@@ -17,7 +17,7 @@ describe('Identity PostgreSQL connection configuration', () => {
         loadPostgresSslConfig(
           'postgres://identity@db.example.invalid/forumkit_identity',
           'production',
-          undefined,
+          '',
         ),
       ),
     ).toThrow('DATABASE_TLS_CA_FILE');
@@ -27,7 +27,7 @@ describe('Identity PostgreSQL connection configuration', () => {
     expect(() =>
       Effect.runSync(
         loadPostgresSslConfig(
-          'postgres://identity@db.example.invalid/forumkit_identity?sslmode=require',
+          'postgres://identity@db.example.invalid/forumkit_identity?ssl=0',
           'production',
           '/etc/forumkit/database-ca.pem',
         ),

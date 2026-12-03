@@ -17,7 +17,7 @@ export function loadPostgresSslConfig(
   } catch {
     return Effect.fail(new Error('Identity database connection URL is invalid'));
   }
-  const conflictingOptions = ['sslmode', 'sslcert', 'sslkey', 'sslrootcert'];
+  const conflictingOptions = ['ssl', 'sslmode', 'sslcert', 'sslkey', 'sslrootcert'];
   if (
     Array.from(connectionUrl.searchParams.keys()).some((key) =>
       conflictingOptions.includes(key.toLowerCase()),
