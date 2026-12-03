@@ -1,0 +1,19 @@
+http:
+  routers:
+    forumkit-web:
+      entryPoints: [web]
+      rule: Host(`forumkit.localhost`)
+      service: forumkit-web
+    forumkit-identity:
+      entryPoints: [web]
+      rule: Host(`identity.localhost`)
+      service: forumkit-identity
+  services:
+    forumkit-web:
+      loadBalancer:
+        servers:
+          - url: http://web:3000
+    forumkit-identity:
+      loadBalancer:
+        servers:
+          - url: http://identity:3001

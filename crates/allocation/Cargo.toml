@@ -1,0 +1,10 @@
+[package]
+name = "forumkit-allocation"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+forumkit-proto = { path = "../proto" }
+prost.workspace = true

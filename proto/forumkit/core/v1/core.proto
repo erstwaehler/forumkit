@@ -1,0 +1,15 @@
+syntax = "proto3";
+
+package forumkit.core.v1;
+
+service CoreService {
+  rpc GetServiceInfo(GetServiceInfoRequest) returns (GetServiceInfoResponse);
+}
+
+message GetServiceInfoRequest {}
+
+message GetServiceInfoResponse {
+  string service_name = 1;
+  string version = 2;
+  string environment = 3;
+}

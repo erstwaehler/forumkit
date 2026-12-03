@@ -1,0 +1,285 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  web-and-contracts:
+    name: Web, TypeScript and Protobuf
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Fetch the Protobuf compatibility baseline
+        if: github.ref != 'refs/heads/main'
+        run: git fetch --no-tags origin +refs/heads/main:refs/heads/main
+
+      - name: Set up Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: 1.4.4
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Lint
+        run: bun run lint
+
+      - name: Typecheck
+        run: bun run typecheck
+
+      - name: Build web and workspace packages
+        run: bun run build
+
+      - name: Verify the production development-route boundary
+        run: bun run web:production-smoke
+
+      - name: Lint Protobuf
+        run: bun run proto:lint
+
+      - name: Verify generated Protobuf bindings
+        run: bun run proto:check-generated
+
+      - name: Check Protobuf compatibility against main
+        run: bun run proto:breaking
+
+  rust:
+    name: Rust quality gates
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Rust
+        uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Run Rust tests
+        run: cargo test --workspace --locked
+
+  integration:
+    name: PostgreSQL, Identity and native gRPC
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    services:
+      postgres:
+        image: postgres:17.7-alpine
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: forumkit-ci-postgres-password
+          POSTGRES_DB: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d postgres"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 12
+    env:
+      APP_ENV: test
+      BETTER_AUTH_SECRET: forumkit-test-only-better-auth-secret-32-characters
+      BETTER_AUTH_URL: http://127.0.0.1:3011
+      TRUSTED_ORIGIN: http://127.0.0.1:3000
+      CORE_MIGRATION_DATABASE_URL: postgres://forumkit_core_migrator:forumkit-ci-core-migrate@127.0.0.1:5432/forumkit_core
+      CORE_DATABASE_URL: postgres://forumkit_core_app:forumkit-ci-core-app@127.0.0.1:5432/forumkit_core
+      IDENTITY_MIGRATION_DATABASE_URL: postgres://forumkit_identity_migrator:forumkit-ci-identity-migrate@127.0.0.1:5432/forumkit_identity
+      IDENTITY_DATABASE_URL: postgres://forumkit_identity_app:forumkit-ci-identity-app@127.0.0.1:5432/forumkit_identity
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: 1.4.4
+
+      - name: Set up Rust
+        uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2
+
+      - name: Install Bun dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Build Identity service
+        run: bun run --cwd services/identity build
+
+      - name: Seed an interrupted database bootstrap
+        run: |
+          docker exec -i "${{ job.services.postgres.id }}" psql -v ON_ERROR_STOP=1 -U postgres -d postgres <<'SQL'
+          CREATE ROLE forumkit_core_migrator LOGIN PASSWORD 'interrupted-bootstrap-test';
+          CREATE ROLE forumkit_core_app LOGIN PASSWORD 'interrupted-bootstrap-test';
+          CREATE ROLE forumkit_identity_migrator LOGIN PASSWORD 'interrupted-bootstrap-test';
+          CREATE ROLE forumkit_identity_app LOGIN PASSWORD 'interrupted-bootstrap-test';
+          CREATE DATABASE forumkit_core OWNER forumkit_core_migrator;
+          CREATE DATABASE forumkit_identity OWNER forumkit_identity_migrator;
+          SQL
+
+      - name: Bootstrap and verify isolated database setup is repeatable
+        env:
+          PGHOST: 127.0.0.1
+          PGPORT: "5432"
+          PGUSER: postgres
+          PGDATABASE: postgres
+          PGPASSWORD: forumkit-ci-postgres-password
+          CORE_APP_DB_PASSWORD: forumkit-ci-core-app
+          CORE_MIGRATION_DB_PASSWORD: forumkit-ci-core-migrate
+          IDENTITY_APP_DB_PASSWORD: forumkit-ci-identity-app
+          IDENTITY_MIGRATION_DB_PASSWORD: forumkit-ci-identity-migrate
+        run: |
+          docker cp infrastructure/compose/postgres/init/001-roles.sh "${{ job.services.postgres.id }}:/tmp/forumkit-database-bootstrap.sh"
+          for attempt in 1 2; do
+            docker exec \
+              --env "PGHOST=$PGHOST" --env "PGPORT=$PGPORT" \
+              --env "PGUSER=$PGUSER" --env "PGDATABASE=$PGDATABASE" --env "PGPASSWORD=$PGPASSWORD" \
+              --env "CORE_APP_DB_PASSWORD=$CORE_APP_DB_PASSWORD" \
+              --env "CORE_MIGRATION_DB_PASSWORD=$CORE_MIGRATION_DB_PASSWORD" \
+              --env "IDENTITY_APP_DB_PASSWORD=$IDENTITY_APP_DB_PASSWORD" \
+              --env "IDENTITY_MIGRATION_DB_PASSWORD=$IDENTITY_MIGRATION_DB_PASSWORD" \
+              "${{ job.services.postgres.id }}" sh /tmp/forumkit-database-bootstrap.sh
+          done
+
+      - name: Run Core migration
+        run: cargo run --locked -p forumkit-core -- migrate
+
+      - name: Verify Bun to Tonic over native gRPC
+        run: bun run grpc:smoke
+
+      - name: Run Better Auth migration
+        run: bun run --cwd services/identity migrate
+
+      - name: Verify Identity database startup and disabled registration
+        run: bun tests/integration/identity-smoke.ts
+
+      - name: Verify database role isolation
+        run: bun run --cwd services/identity database-boundaries:smoke
+
+  browser-smoke:
+    name: Playwright web smoke
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: 1.4.4
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Install Playwright Chromium
+        run: bunx playwright install --with-deps chromium
+
+      - name: Run browser smoke tests
+        run: bun run e2e
+
+      - name: Run bounded k6 smoke against a local target
+        env:
+          K6_BASE_URL: http://127.0.0.1:3000/
+        run: |
+          APP_ENV=development CORE_GRPC_URL=127.0.0.1:50099 bun run --bun --cwd apps/web dev --host 127.0.0.1 --port 3000 --strictPort > /tmp/forumkit-web.log 2>&1 &
+          web_pid=$!
+          trap 'kill "$web_pid" 2>/dev/null || true' EXIT
+          ready=false
+          for attempt in $(seq 1 60); do
+            if curl --fail --silent http://127.0.0.1:3000/ > /dev/null; then ready=true; break; fi
+            sleep 1
+          done
+          if [ "$ready" != true ]; then cat /tmp/forumkit-web.log; exit 1; fi
+          scripts/run-k6.sh
+
+  container-builds:
+    name: Build service images for AMD64 and ARM64
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3
+
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+
+      - name: Build web image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: apps/web/Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: false
+          tags: forumkit-web:ci
+          cache-from: type=gha,scope=forumkit-web
+          cache-to: type=gha,scope=forumkit-web,mode=max
+
+      - name: Build Identity image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: services/identity/Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: false
+          tags: forumkit-identity:ci
+          cache-from: type=gha,scope=forumkit-identity
+          cache-to: type=gha,scope=forumkit-identity,mode=max
+
+      - name: Build Core image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: services/core/Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: false
+          tags: forumkit-core:ci
+          cache-from: type=gha,scope=forumkit-core
+          cache-to: type=gha,scope=forumkit-core,mode=max
+
+      - name: Build Solver image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: services/solver/Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: false
+          tags: forumkit-solver:ci
+          cache-from: type=gha,scope=forumkit-solver
+          cache-to: type=gha,scope=forumkit-solver,mode=max
+
+      - name: Build Mailer image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: services/mailer/Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: false
+          tags: forumkit-mailer:ci
+          cache-from: type=gha,scope=forumkit-mailer
+          cache-to: type=gha,scope=forumkit-mailer,mode=max

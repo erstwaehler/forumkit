@@ -1,0 +1,12 @@
+.git
+.env
+node_modules
+target
+.turbo
+.output
+dist
+coverage
+playwright-report
+test-results
+infrastructure/opentofu/**/.terraform
+infrastructure/opentofu/**/terraform.tfstate*
