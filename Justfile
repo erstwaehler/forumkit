@@ -43,10 +43,11 @@ test:
 integration:
     scripts/compose.sh -f infrastructure/compose/compose.yml --profile core up --detach postgres
     scripts/apply-postgres-boundaries.sh
+    bun run --cwd services/identity build
     CORE_MIGRATION_DATABASE_URL=postgres://forumkit_core_migrator:${CORE_MIGRATION_DB_PASSWORD}@127.0.0.1:${POSTGRES_PORT:-5432}/forumkit_core APP_ENV=test cargo run --locked -p forumkit-core -- migrate
     cargo build --locked -p forumkit-core
     CORE_DATABASE_URL=postgres://forumkit_core_app:${CORE_APP_DB_PASSWORD}@127.0.0.1:${POSTGRES_PORT:-5432}/forumkit_core APP_ENV=test bun run grpc:smoke
-    IDENTITY_MIGRATION_DATABASE_URL=postgres://forumkit_identity_migrator:${IDENTITY_MIGRATION_DB_PASSWORD}@127.0.0.1:${POSTGRES_PORT:-5432}/forumkit_identity APP_ENV=test BETTER_AUTH_SECRET=${BETTER_AUTH_SECRET} BETTER_AUTH_URL=${BETTER_AUTH_URL} TRUSTED_ORIGIN=${TRUSTED_ORIGIN} bun run --cwd services/identity migrate:dev
+    IDENTITY_MIGRATION_DATABASE_URL=postgres://forumkit_identity_migrator:${IDENTITY_MIGRATION_DB_PASSWORD}@127.0.0.1:${POSTGRES_PORT:-5432}/forumkit_identity APP_ENV=test BETTER_AUTH_SECRET=${BETTER_AUTH_SECRET} BETTER_AUTH_URL=${BETTER_AUTH_URL} TRUSTED_ORIGIN=${TRUSTED_ORIGIN} bun run --cwd services/identity migrate
     IDENTITY_DATABASE_URL=postgres://forumkit_identity_app:${IDENTITY_APP_DB_PASSWORD}@127.0.0.1:${POSTGRES_PORT:-5432}/forumkit_identity APP_ENV=test BETTER_AUTH_URL=http://127.0.0.1:3011 TRUSTED_ORIGIN=http://127.0.0.1:3000 bun tests/integration/identity-smoke.ts
     CORE_DATABASE_URL=postgres://forumkit_core_app:${CORE_APP_DB_PASSWORD}@127.0.0.1:${POSTGRES_PORT:-5432}/forumkit_core IDENTITY_DATABASE_URL=postgres://forumkit_identity_app:${IDENTITY_APP_DB_PASSWORD}@127.0.0.1:${POSTGRES_PORT:-5432}/forumkit_identity bun run --cwd services/identity database-boundaries:smoke
 

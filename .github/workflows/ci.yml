@@ -121,6 +121,9 @@ jobs:
       - name: Install Bun dependencies
         run: bun install --frozen-lockfile
 
+      - name: Build Identity service
+        run: bun run --cwd services/identity build
+
       - name: Create isolated test databases and roles
         env:
           POSTGRES_PASSWORD: forumkit-ci-postgres-password
