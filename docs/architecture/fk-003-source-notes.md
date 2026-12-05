@@ -1,6 +1,6 @@
 # FK-003 first-party source notes
 
-Source check date: 2026-12-05. These references support the FK-003 proposals; they do not prove ForumKit infrastructure has been deployed or tested. No Frankfurt price estimate is included because it depends on workload sizing, retention, traffic, and selected endpoints.
+Source check date: 2026-12-06. These references support the FK-003 proposals; they do not prove ForumKit infrastructure has been deployed or tested. No Frankfurt price estimate is included because it depends on workload sizing, retention, traffic, and selected endpoints.
 
 ## ECS, EC2, ARM64, and Spot
 
@@ -18,6 +18,7 @@ Source check date: 2026-12-05. These references support the FK-003 proposals; th
 
 ## Observability storage and recovery
 
+- [OpenTelemetry Collector resiliency](https://opentelemetry.io/docs/collector/resiliency/): exporter sending queues are in memory by default. The `file_storage` extension persists a queue on local disk so the Collector can resume export after restart. A queue can still lose data if its disk fails, its capacity fills, or retry limits expire; back up the persistent directory and set explicit capacity and retry bounds.
 - [Loki storage configuration](https://grafana.com/docs/loki/latest/configure/storage/): Loki supports S3 object storage for chunks and the TSDB single-store model for index and chunk data. Loki enforces configured retention for object storage; bucket lifecycle rules may be an additional safeguard. EC2 instance roles can provide S3 access without embedding static credentials.
 - [Loki write-ahead log](https://grafana.com/docs/loki/latest/operations/storage/wal/): the ingester WAL records acknowledged incoming data on local disk and replays it after restart. A backup must preserve the WAL and checkpoint files from persistent storage, or verify a flush before accepting the backup. Do not assume a clean shutdown flushes pending chunks; the current configuration reference defaults `flush-on-shutdown` to false.
 - [Tempo configuration](https://grafana.com/docs/tempo/latest/configuration/): Tempo supports S3, other object stores, and local filesystem storage; the docs recommend object storage for production. Local disk remains an operational dependency for components and caches, so S3 does not eliminate host recovery needs.
