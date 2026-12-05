@@ -1,49 +1,123 @@
 # Proposed AWS target
 
-Status: Proposed design only. No account, infrastructure, provider configuration, state backend or AWS resource is created by this repository foundation.
+Status: Proposed design only. No account, infrastructure, provider configuration, state backend, or AWS resource exists in this repository yet. The lifecycle, state, network, cost, command, and implementation details are in [FK-003](fk-003.md).
 
-## Target shape
+## Environment isolation
 
-- Region: `eu-central-1`; separate Development and Production member accounts.
-- Classic Amazon ECS using EC2 Auto Scaling Groups and ECS capacity providers, with ARM64 Graviton instances. Spot is for interruptible, non-critical work; event operations retain an On-Demand baseline and capacity headroom.
-- Aurora Serverless PostgreSQL is the relational target. Confirm engine/version and region support for auto-pause to zero before relying on scale-to-zero; configure maximum capacity, timeout and wake-up expectations for event traffic.
-- Lambda is the preferred execution adapter for bounded Solver and Mailer jobs. ECS RunTask remains an optional Solver path if benchmarks or job duration require it.
-- SQS queues with dead-letter queues isolate retryable Solver and Mailer work. SES is a future delivery provider.
-- S3 stores encrypted backups and explicitly controlled artifacts. IAM roles, KMS encryption, and ECR and/or GHCR provide workload and artifact boundaries.
-- Traefik remains useful for development and self-hosted installs. A public ALB is optional for production event operations, not a dormant default.
+Development and Production are separate AWS accounts in `eu-central-1`. They use the same reviewed OpenTofu modules, with separate roles, state buckets, encryption keys, VPCs, data, and approval paths.
 
-## Network proposal
+```mermaid
+flowchart LR
+  Repo[ForumKit repository\nshared pinned OpenTofu modules]
+  Repo --> DevRoot[Development roots and state]
+  Repo --> ProdRoot[Production roots and state]
+  DevRoot --> DevAcct[Development AWS account\neu-central-1]
+  ProdRoot --> ProdAcct[Production AWS account\neu-central-1]
+  DevAcct -. separate account, role, keys, data .- ProdAcct
+```
 
-Use private subnets for ECS tasks and PostgreSQL. Do not assign public IPs to database instances. Security groups should allow only: ingress to the selected web ingress; ingress from the BFF/task security group to Core gRPC; Identity access from the BFF and approved callback paths; database access from the owning service task only; and egress to named AWS endpoints or approved external identity/email hosts. No broad `0.0.0.0/0` database or service ingress.
+## Application and observability architecture
 
-For AWS service access without a permanent NAT Gateway, use VPC endpoints where supported: S3 gateway endpoint, ECR API and Docker endpoints, CloudWatch Logs, SSM, KMS and other required AWS APIs. Put services in private subnets and use narrowly scoped endpoint policies. Calls to external OIDC providers or public APIs need controlled egress. During a time-bounded Development/Event profile, choose either a temporary NAT Gateway with an explicit deletion schedule or a reviewed egress proxy/NAT instance; the higher availability requirement for event traffic and its cost must be decided before implementation. A zero-egress profile cannot reach external OIDC issuers or SES public endpoints.
+```mermaid
+flowchart LR
+  Users[Event users]
 
-Service discovery should use ECS Service Connect or Cloud Map within the VPC, with mTLS still required at the application boundary. Do not expose native gRPC to the public internet. If an ALB is selected, terminate public HTTPS there and use separately authenticated/encrypted internal service calls. The exact ingress topology is unresolved.
+  subgraph EnvVPC[Environment VPC, eu-central-1]
+    SlimEntry[Traefik\nslim mode only]
+    LiveEntry[Public ALB\nlive mode only]
+    subgraph AppAZ1[Application AZ 1]
+      ECS1[ECS EC2 Capacity Provider\nGraviton ARM64]
+      Web
+      Core[Core gRPC]
+      Identity[Identity HTTPS]
+      ECS1 --- Web
+      ECS1 --- Core
+      ECS1 --- Identity
+    end
+    subgraph AppAZ2[Application AZ 2, live mode]
+      ECS2[ECS EC2 Capacity Provider\nbounded scaling]
+    end
+    subgraph O11yAZ[Observability AZ, distinct from primary app host]
+      O11yHost[Dedicated EC2 observability host]
+      OTel[OpenTelemetry Collector\nprivate receiver]
+      Prom[Prometheus]
+      Loki[Loki]
+      Tempo[Tempo]
+      Grafana[Grafana\nprivate administration]
+      Alertmanager[Alertmanager]
+      O11yHost --- OTel
+      OTel --> Prom
+      OTel --> Loki
+      OTel --> Tempo
+      Prom --> Alertmanager
+      Grafana --> Prom
+      Grafana --> Loki
+      Grafana --> Tempo
+    end
+    Aurora[(Aurora Serverless PostgreSQL\nprivate cluster)]
+    CoreDB[(Core database)]
+    IdentityDB[(Identity database)]
+    Aurora --- CoreDB
+    Aurora --- IdentityDB
+    Core --> CoreDB
+    Identity --> IdentityDB
+    Endpoints[Selected private VPC endpoints]
+    Web --> Core
+    Web --> Identity
+    Web -->|safe telemetry only| OTel
+    Core -->|safe telemetry only| OTel
+    Identity -->|safe telemetry only| OTel
+  end
 
-## Operational profiles
+  Users --> SlimEntry
+  Users --> LiveEntry
+  subgraph Managed[Regional AWS services]
+    SolverQueue[SQS Solver queue + DLQ]
+    MailQueue[SQS Mailer queue + DLQ]
+    Solver[Solver Lambda\npseudonymized input]
+    Mailer[Mailer Lambda\nno database access]
+    SES[SES]
+    Artifacts[(S3 application data and backups)]
+    LokiArchive[(Encrypted Loki S3 archive)]
+    TempoArchive[(Encrypted Tempo S3 archive)]
+    BackupArchive[(Versioned backup S3 archive)]
+    ECR[ECR images by digest]
+    KMS[KMS keys and grants]
+  end
+  SlimEntry --> Web
+  LiveEntry --> Web
+  Core --> SolverQueue
+  Core --> MailQueue
+  SolverQueue --> Solver
+  MailQueue --> Mailer
+  Mailer --> SES
+  ECS1 --> Endpoints
+  ECS2 --> Endpoints
+  Endpoints --> ECR
+  Endpoints --> SolverQueue
+  Endpoints --> Artifacts
+  Loki --> LokiArchive
+  Tempo --> TempoArchive
+  Prom --> BackupArchive
+  Grafana --> BackupArchive
+  Alertmanager --> BackupArchive
+  KMS -. encrypts .-> Aurora
+  KMS -. encrypts .-> Artifacts
+  KMS -. encrypts .-> LokiArchive
+  KMS -. encrypts .-> TempoArchive
+  KMS -. encrypts .-> BackupArchive
+```
 
-1. **Dormant:** desired ECS count zero, no ALB, no public IPs, no NAT Gateway, and no active development services. Retain only explicitly approved data, encryption keys, queues and artifacts. Confirm how Aurora pauses and how restoration/readiness behaves before describing this profile as zero-cost.
-2. **Development:** short-lived infrastructure with synthetic data, least-privilege developer roles, private DB, bounded log retention, and teardown automation. No production participant data.
-3. **Event:** pre-scaled On-Demand baseline, capacity-provider scaling with optional Spot for replaceable tasks, tested database capacity, monitored queue depth and delivery, tested backup restoration, and a documented incident/rollback plan. No production provisioning until organizational approval.
+The diagram shows alternatives, not simultaneously active ingress. `slim` exposes only Traefik on ports 80/443. `live` uses an ALB across at least two application AZs. Application services, PostgreSQL, SQS, and the Collector stay private. Security groups allow only named service-to-service flows. The observability host has no public listener; administration uses SSM or a separately approved private access path.
 
-## IAM and deployment
+## Main choices
 
-Use GitHub Actions OIDC federation to assume narrowly scoped roles, split by account and environment. CI validation jobs get read-only repository permissions and no cloud credentials. A separate protected deployment workflow, human approval, immutable artifact digest and environment-specific trust policy are future work. Never store long-lived AWS credentials in GitHub secrets or repository files.
+- Use classic ECS EC2 Auto Scaling group capacity providers on Graviton ARM64. EKS and long-term compute commitments are out of scope. Development may use Spot for interruption-tolerant work. Production has an On-Demand baseline. `live` has a pre-scaled minimum across two AZs and an explicit finite maximum.
+- Use Aurora Serverless PostgreSQL with private access. Zero-ACU auto-pause is conditional on engine/version support and connection behavior. Storage and backups remain billable while compute is paused.
+- Use SQS and DLQs for bounded jobs. Solver receives pseudonymized inputs and no database or Identity access. Mailer remains database-free; production SES delivery and caller authorization are not implemented.
+- Use ECR as the proposed default registry, S3 for application artifacts/backups, IAM roles instead of long-lived workload keys, and KMS for encryption.
+- Keep NAT Gateway out of permanent profiles. Use a public slim host with restrictive ingress, private live tasks with the required AWS endpoints, and an explicitly time-bounded egress path only when external OIDC/API calls require it.
+- Use Traefik in low-cost `slim` and ALB for multi-AZ `live`. Do not expose Core gRPC, database, Collector, Prometheus, Loki, Tempo, Grafana, or Alertmanager publicly.
+- Run production observability on a separate EC2 host in a different AZ from the primary application host, in the same region. Loki and Tempo use S3; Prometheus keeps its TSDB on encrypted local EBS and uses versioned S3 backups.
 
-## Pending questions
-
-- Concrete production ingress topology (public ALB, CDN, or other reviewed edge).
-- Final EC2 instance families, counts, capacity-provider weights, and event scaling bounds.
-- Whether Solver uses Lambda, ECS RunTask, or both after representative benchmarks.
-- ECR, GHCR, or a documented split registry strategy.
-- Production metrics/logs/traces hosting (CloudWatch, Loki/Tempo, or managed service).
-- Availability and maintenance responsibilities for school-specific OIDC providers.
-- Formal privacy controller/processor and school/event responsibilities.
-- Verified AWS credit eligibility; no Free Tier or credit assumptions are included.
-
-## References
-
-- [ECS capacity providers](https://docs.aws.amazon.com/AmazonECS/latest/developerguide/asg-capacity-providers.html)
-- [Aurora Serverless v2 auto-pause](https://docs.aws.amazon.com/AmazonRDS/latest/AuroraUserGuide/aurora-serverless-v2-auto-pause.html)
-- [AWS VPC endpoints](https://docs.aws.amazon.com/vpc/latest/privatelink/vpc-endpoints.html)
-- [GitHub Actions OIDC in AWS](https://docs.aws.amazon.com/IAM/latest/UserGuide/id_roles_create_for-idp_oidc.html)
+For mode transitions, recurring costs, restore procedures, and implementation ownership, see [FK-003](fk-003.md), [the cost model](cost-model.md), and [monitoring](../../infrastructure/monitoring/README.md). The design is not an AWS quote or evidence of deployed infrastructure. Current first-party constraints are collected in [FK-003 source notes](fk-003-source-notes.md).

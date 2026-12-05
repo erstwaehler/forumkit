@@ -56,4 +56,4 @@ Implemented foundation: workspace configuration, one minimal RPC per service con
 
 ## Follow-up decisions
 
-See [service boundaries](service-boundaries.md), [AWS target](aws-target.md), and ADRs 001–009. ADR 0009 records the accepted Bun and Effect conventions for TypeScript. Other unsettled architecture choices remain marked Proposed.
+See [service boundaries](service-boundaries.md), [AWS target](aws-target.md), [FK-003 coordination design](fk-003.md), and ADRs 001–012. ADR 0009 records the accepted Bun and Effect conventions for TypeScript. ADRs 0010–0012 remain Proposed. The container-free runner, AWS lifecycle, and self-hosted production observability are specifications only; no new runtime behavior is implemented here.
