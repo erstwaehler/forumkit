@@ -41,6 +41,7 @@ Core and Identity expose separate `/livez` and `/readyz` HTTP routes for interna
 - Run Buf lint and breaking checks in CI against the repository default branch or an explicitly pinned baseline.
 - Do not add names, email addresses, school rosters or discussion preferences to Solver messages.
 - Do not log request/response payloads. Metrics labels are bounded to service and method names.
+- Production observability may scrape only Core's existing `/metrics` endpoint from the Collector security group. Keep Core's HTTP listener private; it also serves `/livez` and `/readyz`.
 - Use deadlines and bounded messages; foundation defaults are 2.5 seconds at the BFF, 10 seconds at Core, and 64 KiB messages.
 
 ## Data flow still to design

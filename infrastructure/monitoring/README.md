@@ -29,7 +29,8 @@ flowchart LR
     Grafana --> Tempo
   end
   Web -->|allow-listed telemetry only| Collector
-  Core -->|allow-listed telemetry only| Collector
+  Core -->|allow-listed traces| Collector
+  Collector -.->|scrapes private /metrics| Core
   Identity -->|allow-listed telemetry only| Collector
   Loki --> LokiS3[(Encrypted Loki S3 bucket)]
   Tempo --> TempoS3[(Encrypted Tempo S3 bucket)]
@@ -39,7 +40,9 @@ flowchart LR
   Operator[Operator through SSM or approved VPN] --> Grafana
 ```
 
-The host has no public IP or public listener. Security groups permit telemetry only from named application security groups to the Collector's required OTLP ports. Grafana, Prometheus, Loki, Tempo, and Alertmanager are not internet-accessible. Operators use SSM port forwarding or a separately approved private access path. The app subnet cannot access the storage/query ports directly.
+The host has no public IP or public listener. Security groups permit OTLP writes from named application security groups to the Collector's receiver ports. A separate rule permits only the Collector security group to reach Core's private HTTP listener for `/metrics`; no public or app-ingress path reaches it. That listener also serves `/livez` and `/readyz`, so keep the rule limited to the Collector and do not add other observability-to-application access. Grafana, Prometheus, Loki, Tempo, and Alertmanager are not internet-accessible. Operators use SSM port forwarding or a separately approved private access path. The app subnet cannot access the storage/query ports directly.
+
+Core already exports `/metrics` on its HTTP listener, and the local Prometheus configuration scrapes that endpoint. In production, the Collector's pinned Prometheus receiver scrapes Core over the private rule above, then sends the metrics to Prometheus through the pinned Collector configuration. This requires no new Core instrumentation. Keep metric labels bounded to service and method names under the [service boundary rules](../../docs/architecture/service-boundaries.md).
 
 Loki and Tempo use S3 object storage. Prometheus uses local encrypted EBS because its TSDB requires reliable local storage; EFS/NFS is not a suitable TSDB volume. Grafana's SQLite state, Alertmanager silences, Collector buffers, configuration, and Prometheus data live on encrypted EBS. This makes the host recoverable but not highly available. The [FK-003 source note](../../docs/architecture/fk-003-source-notes.md) links current vendor storage and recovery guidance.
 
@@ -57,12 +60,14 @@ The proposed manifest is versioned as `forumkit-observability-backup/v1`. Each b
 - configuration revision and included service inventory;
 - archive object keys, S3 version IDs, byte sizes, SHA-256 checksums, and KMS key ARN;
 - EBS snapshot IDs and volume roles, if a snapshot supplements the file archive;
-- Prometheus TSDB directory and WAL segment inventory, Grafana database state, Alertmanager state, Collector buffers, dashboards, data sources, rules, and service configuration;
+- Prometheus TSDB directory and WAL segment inventory, Loki WAL and checkpoint inventory, Grafana database state, Alertmanager state, Collector buffers, dashboards, data sources, rules, and service configuration;
 - completion state for each service and upload, plus the result of integrity checks.
 
 Do not put telemetry payloads, secrets, participant identifiers, or raw logs in the manifest. Keep config and dashboards in version control as the source of truth; the archive preserves the running revision and mutable Grafana/Alertmanager state.
 
-`just o11y prod backup` uses a maintenance window for stateful files. It stops Prometheus cleanly, copies the full TSDB directory including `wal/` and head data, stops Grafana and Alertmanager before copying their state, and pauses Collector writes while it snapshots buffered state. It archives the versioned config and service inventory, calculates SHA-256 for each file/archive, uploads to a private versioned S3 bucket with KMS encryption, verifies S3 checksums and object versions, then restarts the stack and checks readiness. The complete Prometheus directory is kept so outstanding WAL data is not silently discarded. Loki and Tempo objects remain in their separate S3 buckets and are covered by their own retention and integrity controls.
+`just o11y prod backup` uses a maintenance window for stateful files. It pauses Collector writes, stops Prometheus cleanly, and copies the full TSDB directory including `wal/` and head data. It stops Loki cleanly and copies its configured WAL directory and checkpoint files from persistent EBS. It stops Grafana and Alertmanager before copying their state, then archives the versioned config and service inventory. It calculates SHA-256 for each file and archive, uploads to a private versioned S3 bucket with KMS encryption, and verifies S3 checksums and object versions. The Prometheus and Loki WALs remain in the archive so acknowledged but unflushed data can be replayed after restore. Loki and Tempo objects remain in their separate S3 buckets and are covered by their own retention and integrity controls.
+
+After any error once a service has stopped, the backup operation restarts every service it stopped, checks readiness, and resumes Collector writes only after the dependencies are healthy. It records the failed phase and recovery result in the manifest and reports the original error. If a restart fails, it leaves Collector writes paused and reports the affected service. For a standalone backup, the operator runs `just o11y prod up` and `just o11y prod status` before retrying. If the failure happened during `cloud prod dead`, the operator first restores the previous converged non-dead mode from the transition record with `just cloud prod slim` or `just cloud prod live`, then runs `just o11y prod up` and `just o11y prod status`. A successful backup leaves the host running after readiness returns.
 
 `freeze` runs the same verified backup sequence, then gracefully stops ingestion and each service before stopping the EC2 instance. It preserves S3 data, encrypted EBS volumes, and snapshots. It does not delete the instance's persistent data volumes or keys.
 

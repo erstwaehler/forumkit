@@ -67,7 +67,7 @@ The proposed command interface is:
 | `just dev-clean` | After typed confirmation, remove only this worktree's databases, roles, local objects, generated secrets, and logs. |
 | `just dev-down-all` | Stop every registered ForumKit runner instance on this machine. Preserve databases and all other Prex sessions/processes. |
 
-When FK-003B is implemented, move the current Compose recipes to explicit names such as `just dev-compose`, `just dev-compose-email`, and `just dev-compose-observe`. Keep Compose for deployment-image and integration testing. Do not remove its existing loopback bindings or database-boundary checks.
+After FK-003B and the later root-`Justfile` integration change both land, move the current Compose recipes to explicit names such as `just dev-compose`, `just dev-compose-email`, and `just dev-compose-observe`. Keep Compose for deployment-image and integration testing. Do not remove its existing loopback bindings or database-boundary checks.
 
 ## Start the stack
 
