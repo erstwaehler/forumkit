@@ -13,7 +13,7 @@ Use shared OpenTofu modules with distinct account-specific roots and remote stat
 
 Support `dead`, `slim`, and `live` modes. `dead` removes running application and observability EC2 instances and application ingress while retaining databases, backups, encryption keys, queues, buckets, and all state. `slim` runs one app host behind Traefik. `live` uses a pre-scaled On-Demand baseline in at least two AZs, ALB ingress, bounded scaling, and optional retryable Spot overflow in Development.
 
-Mode transitions are idempotent and journaled. Scale down by draining services before removing ingress and compute. Production writes require a protected approval and production-specific short-lived role. `cloud-destroy` only deletes application runtime; persistent-data destruction requires a separate proposal and approval.
+Mode transitions are idempotent and journaled. Store desired mode in a versioned per-environment control object in the bootstrap bucket, separate from the operation journal and OpenTofu resource state. Serialize Cloud and O11y mutations with one environment lock and require prior-writer fencing before any replacement resume. For `dead`, drain application work, freeze and reconcile observability, then remove ingress and compute. Rollback writes the previous desired mode before starting mode-gated hosts or services. Production writes require a protected approval and production-specific short-lived role. `cloud-destroy` only deletes application runtime; persistent-data destruction requires a separate proposal and approval.
 
 ## Consequences
 
