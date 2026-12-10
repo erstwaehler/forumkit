@@ -23,18 +23,27 @@ impl MailpitTransport {
         let environment = env::var("APP_ENV")?;
         let host = env::var("EMAIL_SINK_HOST")?;
         let port = env::var("EMAIL_SINK_PORT")?;
-        if environment != "development" || host != "mailpit" || port != "1025" {
+        let native = env::var("EMAIL_SINK_ADAPTER").as_deref() == Ok("native-mailpit");
+        let port_number: u16 = port.parse()?;
+        if !allowed_mailpit_sink(&environment, &host, port_number, native) {
             return Err(
-                "mailer is restricted to APP_ENV=development and the mailpit:1025 sink".into(),
+                "mailer requires the Compose Mailpit sink or explicit native loopback Mailpit"
+                    .into(),
             );
         }
 
         Ok(Self {
-            smtp: AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous("mailpit")
-                .port(1025)
+            smtp: AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(&host)
+                .port(port_number)
                 .build(),
         })
     }
+}
+
+fn allowed_mailpit_sink(environment: &str, host: &str, port: u16, native: bool) -> bool {
+    environment == "development"
+        && ((!native && host == "mailpit" && port == 1025)
+            || (native && host == "127.0.0.1" && port >= 1024))
 }
 
 #[tonic::async_trait]
@@ -153,5 +162,49 @@ async fn shutdown_signal() -> io::Result<()> {
     #[cfg(not(unix))]
     {
         tokio::signal::ctrl_c().await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::allowed_mailpit_sink;
+
+    #[test]
+    fn preserves_compose_sink_and_requires_explicit_native_loopback() {
+        assert!(allowed_mailpit_sink("development", "mailpit", 1025, false));
+        assert!(allowed_mailpit_sink(
+            "development",
+            "127.0.0.1",
+            41000,
+            true
+        ));
+        for host in [
+            "smtp.example.invalid",
+            "0.0.0.0",
+            "localhost",
+            "127.0.0.1.example.invalid",
+        ] {
+            assert!(!allowed_mailpit_sink("development", host, 41000, true));
+        }
+        assert!(!allowed_mailpit_sink(
+            "production",
+            "127.0.0.1",
+            41000,
+            true
+        ));
+        assert!(!allowed_mailpit_sink("test", "mailpit", 1025, false));
+        assert!(!allowed_mailpit_sink(
+            "development",
+            "127.0.0.1",
+            41000,
+            false
+        ));
+        assert!(!allowed_mailpit_sink(
+            "development",
+            "mailpit",
+            41000,
+            false
+        ));
+        assert!(!allowed_mailpit_sink("development", "127.0.0.1", 25, true));
     }
 }

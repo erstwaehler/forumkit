@@ -1,73 +1,166 @@
 # Local development
 
-## Prerequisites
+## Native worktree runner
 
-- Bun version pinned by `package.json` (`bun@1.4.4`).
-- Rust toolchain pinned by `rust-toolchain.toml` (`1.100.0`) with Cargo.
-- Docker Engine with Docker Compose v2, or Podman with a compatible Compose provider.
-- `just` and Playwright Chromium for browser smoke tests. Buf CLI is installed
-  in the Bun workspace, and Rust Protobuf generation uses a vendored `protoc`.
-- k6 is optional as a host tool; `just smoke` can run the pinned k6 container
-  through Docker or Podman when a local k6 binary is not installed.
+The native runner uses one host PostgreSQL server and separate databases, roles,
+credentials, build outputs, Vite caches, objects and logs for every canonical Git
+worktree root. The instance key is the first 24 hex digits of SHA-256 of that root.
+Branch renames do not change the key. Moving a worktree creates a new instance;
+clean its old resources before moving it. Use synthetic data only.
 
-No AWS account, cloud credentials, real school credentials, email provider credentials, or personal data is needed for local development.
+The supported baseline is Linux, Bun 1.4.4, Rust/Cargo 1.100.0, PostgreSQL 17.7,
+Prex 0.1.0, cargo-watch 8.5.3, protoc and util-linux flock. Just is optional for the
+direct script interface. Optional email uses Mailpit 1.27.10. The runner checks
+Prex's exact version because its session JSON and lifecycle are part of the safety
+boundary. Missing tools fail with an actionable error. It installs no system
+packages, never uses sudo, and has no Docker dependency.
 
-## Native worktree runner proposal
+Install prerequisites explicitly using your distribution's package manager or
+user-local tools. On NixOS, provision PostgreSQL 17 with `services.postgresql`,
+loopback-only `settings.listen_addresses`, SCRAM host authentication and peer
+local authentication. Add Bun, Rust, protoc, Just, util-linux and cargo-watch to
+your development shell, pinning the nixpkgs revision in your own flake lock.
+Prex 0.1.0 and Mailpit 1.27.10 are separately pinned upstream binaries. No flake or
+system configuration is changed by this task.
 
-FK-003 proposes a container-free developer loop. This is a specification, not an available command yet. Until FK-003B lands, `just dev` still starts the Compose profile described below. Runner tooling will use Bun and Effect for asynchronous work, process lifecycles, and cleanup, matching the TypeScript service convention.
+On ordinary Linux, a user-owned PostgreSQL installation also works. The tested
+source build is PostgreSQL 17.7 from
+`https://ftp.postgresql.org/pub/source/v17.7/postgresql-17.7.tar.bz2`, verified with
+its adjacent `.sha256` file. Configure with a user-owned `--prefix`,
+`--without-icu --without-readline --without-zlib`, then `make -j2` and
+`make install`. Add its `bin` to PATH. Install the watcher explicitly with
+`cargo install cargo-watch --version 8.5.3 --locked --root <user-directory> -j 2`.
+Download Mailpit 1.27.10 from its tagged upstream release when testing email.
+These are prerequisite instructions, not commands run implicitly by setup.
 
-```mermaid
-flowchart LR
-  Dev[Developer] --> Just[just dev]
-  Just --> Runner[ForumKit runner\nBun + Effect]
-  Runner --> Prex[Prex local session\nport allocation and process graph]
-  Prex --> Web[Web BFF\nloopback]
-  Prex --> Identity[Identity\nloopback]
-  Prex --> Core[Core Rust service\nloopback]
-  Web --> Core
-  Web --> Identity
-  Browser[Browser] -->|selected preview only| Web
-  Core --> DBs[(Shared local PostgreSQL\nper-worktree databases/roles)]
-  Runner --> Jobs[Optional in-memory job adapter]
-  Runner --> Objects[Worktree object directory]
-  Runner --> Mail[Optional Mailpit sink\nloopback only]
+For an explicit, user-owned shared host cluster:
+
+```sh
+scripts/local-dev/host-postgres.sh init
+scripts/local-dev/host-postgres.sh start
+scripts/local-dev/run doctor
+scripts/local-dev/run setup
+scripts/local-dev/run dev
 ```
 
-The runner will identify a worktree with its canonical `git rev-parse --show-toplevel` path, hash that path for a short stable local ID, and use that ID for its Prex session names, database names/roles, generated environment file, logs, and object directory. It will use a per-worktree lock so two runner processes cannot control the same worktree. Different T3 Code worktrees can run concurrently without relying on branch names.
+The host helper uses `$XDG_STATE_HOME/forumkit/postgres`, defaulting to
+`~/.local/state/forumkit/postgres`, port 55432, a mode-0700 socket directory,
+peer socket authentication for the current Unix user, and SCRAM TCP passwords.
+It never stops PostgreSQL. Do not initialize a second cluster for each worktree.
+For an existing local server, explicitly set `FK_LOCAL_PGHOST`,
+`FK_LOCAL_PGPORT`, `FK_LOCAL_PGUSER`, and, if required, `FK_LOCAL_PGPASSWORD`
+before the first setup. Only an absolute socket directory, `127.0.0.1`, or `::1`
+is accepted. The server must report loopback-only listen addresses. Admin
+connection details are saved in the owner-only worktree configuration. They are
+local development credentials, never cloud credentials. Use a host where the
+admin may create roles/databases, and do not point this tool at production data.
+Socket admin connections still require the same server to accept app passwords
+on loopback TCP at the configured port.
 
-The host runs one shared local PostgreSQL server. The runner accepts only a Unix socket or loopback connection, then creates separate Core and Identity databases and app/migration roles for this worktree. It runs the existing migrations with those credentials. It must not import `.env.example`'s fixed Compose passwords, read production data, or accept a remote database URL. Generated local values live under an ignored `.local-dev/<worktree-id>/` directory with owner-only permissions. Cleanup drops only the databases and roles whose generated names match that worktree ID, after active connections end and after typed confirmation.
+Setup installs locked Bun dependencies, creates/reconciles the four restricted
+roles and two databases, revokes PUBLIC database/schema rights, then runs Core
+and Better Auth migrations separately. It is repeatable and retains credentials.
+Stop the worktree before rerunning migrations. Startup never runs migrations.
 
-Prex is the proposed session manager and port allocator. I verified the installed `prex` CLI reports version `0.1.0`, `prex list --json` returned an empty list, and its current command help includes `start`, `list`, `status`, and `stop`. The hosted [configuration guide](https://prex.djl.foundation/docs/configuration/) documents `config/prex.toml`, named service graphs, dependency/readiness checks, and up to five port roles per graph. The [session guide](https://prex.djl.foundation/docs/sessions/) documents JSON session records with working directory and log path, and stopping a session to release ports and child process groups. These were the available interfaces at review time. The Prex site is documentation and installation; ForumKit uses the local CLI and config, with no hosted API or credentials.
+Until the integration change imports these recipes into the root Justfile, use:
 
-The base Prex graph should reserve separate ports for Web, Identity, Core gRPC, and Core HTTP. Core exposes readiness and metrics on the same HTTP listener. Optional Solver and email profiles use separate named sessions so each graph stays within Prex's five-role limit. The config contains command arrays, port templates, and readiness probes only. `dev-list`, `dev-logs`, and `dev-down` must select records by verified worktree path and Prex session ID, not by a possibly reused name. `dev-down-all` stops only recorded ForumKit sessions. It must never call global `prex stop-all`.
+```sh
+just --justfile justfiles/local.just local-setup
+just --justfile justfiles/local.just dev
+just --justfile justfiles/local.just dev web
+just --justfile justfiles/local.just dev core
+just --justfile justfiles/local.just dev identity
+just --justfile justfiles/local.just dev-list
+just --justfile justfiles/local.just dev-logs
+just --justfile justfiles/local.just dev-down
+just --justfile justfiles/local.just dev-clean delete-<printed-instance-id>
+just --justfile justfiles/local.just dev-down-all
+```
 
-The runner integration contract is local CLI plus `config/prex.toml`, not a hosted HTTP API. The installed CLI and public documentation were inspected, but an actual ForumKit service graph was not started. FK-003B must verify the installed CLI's JSON fields, worktree matching, five-role allocation under parallel starts, process-group shutdown after a child crash, retained log paths, and recovery from a stale runner lock. It must pin or check a supported Prex version. If `prex.djl.foundation` was intended to mean a remote port-allocation API, its current public docs provide no endpoint or credentials; that interface remains unresolved and must be specified before any remote call.
+The equivalent script actions are `setup`, `dev [stack|web|core|identity|email|solver]`,
+`list`, `logs`, `down`, `clean delete-<instance-id>`, and `down-all`.
+`status` emits JSON without secrets. `logs` prints the last 80 lines per service;
+use `tail -F .local-dev/<id>/logs/<service>.log` for continuous output. The default
+and `web` profiles start Web, Identity and Core. Selecting Core or Identity starts
+only that service. One profile may run per worktree at a time; stop it before
+switching to email or Solver. A same-worktree double start fails without touching
+the existing session. OS flock serializes mutations and releases on process exit,
+so a crash cannot leave a permanent stale runner lock.
 
-Process Compose was evaluated. It provides process dependencies, health state, logs, and a terminal UI, but it does not allocate ports or identify worktrees. Current Prex already provides a local process graph, named port allocation, readiness, session logs, and process-group shutdown. Running both supervisors would duplicate dependency and shutdown ownership, so FK-003B should use Prex alone first. Reconsider Process Compose only if a local acceptance run shows a specific missing lifecycle feature.
+Prex's documented interface is local CLI and TOML, verified against
+[configuration](https://prex.djl.foundation/docs/configuration/) and
+[sessions](https://prex.djl.foundation/docs/sessions/). The runner uses
+`prex start --name forumkit-<id>-<profile> --json <profile>`, `prex list --json`
+and `prex stop <exact-session-id> --json` from the canonical root. Session ID,
+root, scoped name and loopback URLs must agree before lifecycle actions. The installed 0.1.0 binary rejects the documented TOML service graph syntax,
+although the current source checkout supports it. The executable config therefore
+uses compatible version-1 command scripts with named ports. `graph.ts` performs
+dependency ordering, bounded HTTP probes and child-exit supervision inside one
+Prex-owned process group. This is a tested compatibility layer, not a second
+mandatory supervisor. There is no hosted allocator API. Prex reserves the graph's port roles with exclusive
+lease files and bound probes, releases probes immediately before listener
+startup, and fails safely if an unrelated process wins a bind race. Never rely
+on a pre-probed fixed port. Its five-role limit is respected: base stack four,
+email three, Solver one. The runner never deletes Prex lease files itself.
 
-Current binds need a small local-development change. Web's current Vite script uses `0.0.0.0`; its Prex command must bind to `127.0.0.1`. Core already accepts `CORE_GRPC_BIND` and `CORE_HTTP_BIND`, which the runner can set to loopback. Identity currently hardcodes `0.0.0.0`, so FK-003B must add a host setting and use loopback locally. Rust hot reload can use a pinned `cargo-watch` command; Vite already provides TypeScript hot reload. The process graph waits for the Web and Identity HTTP checks and Core `/readyz` before reporting ready.
+No Tailscale, tunnel, wildcard callback or public preview is enabled. Every app,
+gRPC, health and SMTP listener binds to `127.0.0.1`. Only the Web URL is labelled
+as a browser preview; status includes internal loopback endpoints for diagnostics.
+Identity's callback base and trusted origin use the session's exact allocated
+ports. No actual OIDC provider or real school account is configured.
 
-Local adapters stay local and synthetic:
+Core uses cargo-watch with explicit service paths and `--no-vcs-ignores` to avoid scanning parent-worktree ignore rules; Identity uses Bun watch and Web uses Vite HMR. Each
+worktree owns `.local-dev/<id>/target` and `vite-cache`; dependency download and
+compiler caches may be shared, writable outputs may not. Cargo defaults to one
+build job and the dev profile with debug info disabled. Set `CARGO_BUILD_JOBS`
+explicitly on larger hosts. Rebuilds retain the database and do not run migrations.
+Core is prebuilt before Prex's bounded readiness window. The runner waits for Core
+`/readyz`, Identity `/readyz` and Web `/`. Startup failures name the worktree logs;
+Prex retains its own private session log as well. Startup has a 195-second outer
+limit in addition to Prex's readiness and worker limits.
 
-- Asynchronous jobs use a loopback-only development queue adapter with a bounded in-memory queue that resets on runner restart. It has no AWS credentials, accepts only the pseudonymized job contract, and does not claim to emulate SQS durability or redelivery.
-- Object storage uses a filesystem adapter under `.local-dev/<worktree-id>/objects/` with service-specific subdirectories.
-- Email uses a native Mailpit binary on loopback. The Mailer local configuration must accept only a loopback SMTP sink while preserving the Compose `mailpit:1025` restriction. No public SMTP host or real email can be configured through the local runner.
+`down` preserves databases, objects, mail and logs. It stops matching ForumKit
+sessions only, then recovers surviving owned process groups using Linux PID
+birth time, group ID and random per-start environment tokens. Recycled PIDs and
+unrelated processes are ignored. `status` reports a missing session after a crash
+as stale. Run `down`, then `dev`, to recover. Prex reclaims stale port records only
+when their owner has exited. The runner never uses `prex stop-all` and never
+kills the shared PostgreSQL server. The host registry records only this runner's
+canonical worktree roots. `down-all` takes each worktree's own mutation lock.
 
-Only the process graph needed by the selected development profile should start. The optional Solver remains off by default because it is a stub. Jobs, object storage, and the email sink start only when the feature under development uses them. All internal HTTP, gRPC, job, SMTP, and database listeners bind to loopback. Prex may expose the selected browser preview through its private Tailscale option, but it must never forward internal service ports.
+`clean` requires the exact printed `delete-<id>` argument. It stops this worktree,
+drops only its hash-derived databases and roles, and removes its local state and
+registry entry. This is destructive synthetic-data cleanup. It does not remove
+other worktrees or PostgreSQL. Prex's private historical session logs remain in
+its own state directory and are not deleted by the runner.
 
-The proposed command interface is:
+The email profile runs a per-worktree native Mailpit and database-free Mailer.
+Mailpit has no relay/forward configuration, no inherited `MP_*` settings, reverse
+DNS and version checks are disabled, and only `@forumkit.invalid` recipients are
+accepted. Mailer accepts either the existing Compose `mailpit:1025` sink or the
+explicit native Mailpit adapter at loopback. Nothing enables SES or public SMTP.
+No mailbox is shared between worktrees. Treat loopback as private to the host,
+not as authorization against other local Unix users.
 
-| Command | Scope |
-| --- | --- |
-| `just local-setup` | Check Bun, Rust, Just, Prex, local PostgreSQL client/server, and optional Mailpit; create this worktree's local config, databases, roles, and migrations. |
-| `just dev` | Start the native Web, Identity, and Core graph for this worktree. |
-| `just dev-list` | List ForumKit runner instances across worktrees using their verified local registry and Prex session records. |
-| `just dev-logs` | Follow logs for this worktree's active session; retain stopped logs until cleanup. |
-| `just dev-down` | Stop only this worktree's sessions and child process groups, then release their Prex ports. Leave the shared PostgreSQL server running. |
-| `just dev-clean` | After typed confirmation, remove only this worktree's databases, roles, local objects, generated secrets, and logs. |
-| `just dev-down-all` | Stop every registered ForumKit runner instance on this machine. Preserve databases and all other Prex sessions/processes. |
+The Solver profile still returns UNIMPLEMENTED for allocation. The bounded,
+volatile queue and filesystem object helpers in `scripts/local-dev/adapters.ts`
+are standalone local adapters with no AWS SDK or credentials. They are not wired
+to production services, do not implement SQS durability, and do not implement an
+allocation algorithm. Core and Solver object directories are separate. Optional
+observability is off; no LGTM processes or collector access are required. A
+future C collector interface must be integrated explicitly rather than inheriting
+arbitrary cloud OTel settings.
 
-After FK-003B and the later root-`Justfile` integration change both land, move the current Compose recipes to explicit names such as `just dev-compose`, `just dev-compose-email`, and `just dev-compose-observe`. Keep Compose for deployment-image and integration testing. Do not remove its existing loopback bindings or database-boundary checks.
+For later root Justfile integration, rename existing Compose `dev`, `dev-email`,
+and `dev-observe` to `dev-compose`, `dev-compose-email`, and `dev-compose-observe`,
+then import `justfiles/local.just` and resolve its working-directory setting for
+the root. This task intentionally leaves the root recipes and Compose unchanged.
+
+## Native verification
+
+Run `bun test tests/local-dev`, `just check`, and the explicit two-worktree
+acceptance procedure described in the evidence section below. Never run public
+load tests. Existing Compose instructions follow and remain usable.
 
 ## Start the stack
 
@@ -130,3 +223,94 @@ Use Ctrl-C for foreground `just dev`; use `just down` to stop detached/test prof
 The development status route is only served with `APP_ENV=development`; it intentionally returns not found when `APP_ENV` is unset, invalid, or production. It is not a production health endpoint.
 
 Buf compatibility checks use the fetched base branch. When that baseline contains no `.proto` files, the initial contract introduction has no previous API to compare; the check reports that case and automatically runs normally once the base branch contains contracts.
+
+## FK-003B acceptance evidence, 2026-12-10
+
+All native acceptance items below were executed on Fedora 44 with 15.6 GiB RAM.
+The two Git worktrees were the implementation worktree and a disposable detached
+worktree at `/home/jack/.cache/forumkit-validation`, both based on merged PR #2
+at `7b9a05c`. No commit, push, deployment, merge or cloud change was performed.
+A previous temporary validation worktree disappeared during the host restart;
+the registry now skips missing/moved roots without stopping unrelated sessions.
+
+- [x] Prerequisites and container-free setup. Bun 1.4.4, Cargo 1.100.0, Prex
+  0.1.0, PostgreSQL 17.7, cargo-watch 8.5.3, Mailpit 1.27.10, protoc 3.19.6
+  and util-linux flock 2.41.6 were checked. PostgreSQL was built under a user
+  cache from the checksum-verified upstream source. Mailpit's Linux amd64 archive
+  matched SHA-256 `5686314f7010da85f7f7266a3987399c19b64ccbb394f0bdfca5ee3228ea6837`.
+  No sudo or system-package installation was used. Nix on this host could not
+  create `/nix/store/.links`; the user-owned source installation was used instead.
+- [x] Two concurrent stacks. Instance keys were `01fadeda88ef499d143f927c` and
+  `823e7a328387761e091ce69e`; initial successful session IDs were
+  `59f2d0987ee14873` and `1d3569a1f2894af7`. The executable acceptance check
+  found eight distinct ports, two successful Web SSR-to-native-Core gRPC paths,
+  separate database names/passwords and state paths, and mode-0600 credentials.
+- [x] Negative checks. The two-worktree check tested all eight app/migration
+  roles against both services in both worktrees: 24 forbidden connections were
+  denied, eight intended connections succeeded, and runtime schema creation was
+  denied. Both duplicate starts failed while retaining their sessions. Socket
+  inspection confirmed every application port was loopback-only. Local tests
+  reject remote admin hosts and SQL injection, remove inherited AWS/remote DB/
+  SMTP settings, reject unrelated process ownership, bound the volatile queue,
+  and reject object traversal/overwrite. An actual occupied port remained usable
+  when Prex refused allocation; stopping a successful test session retained an
+  unrelated live lease file. No real accounts or production targets were used.
+- [x] Migrations and development reload. `lifecycle.ts` ran setup twice, received
+  a Vite WebSocket HMR update after loading and changing the route module,
+  observed a changed Rust binary after cargo-watch rebuilt it, and verified Core
+  readiness after restart. Probe source changes were restored. Stopping the
+  first worktree left the other worktree's Web and session ID unchanged.
+- [x] Crash recovery and ownership. The lifecycle test SIGKILLed the exact owned
+  Prex worker, observed stale status, ran `down`, and successfully restarted the
+  stack while the peer remained usable. Logs/status commands were executed.
+  `down-all` stopped registered ForumKit sessions while a separately started
+  synthetic unrelated Prex session still served its response; that test session
+  was then stopped by its exact ID. No global Prex stop command was used.
+- [x] Compose compatibility and quality gates. The unchanged Compose definition
+  rendered successfully through rootless Podman with the example local variables.
+  The existing Compose Mailpit transport is covered by the Mailer unit test.
+  `just check`, runner/test TypeScript checks, eight local Bun tests, the Mailer
+  Rust test and `git diff --check` passed. A full Compose image-build/integration
+  run was not performed; the compatibility evidence here is configuration
+  validation and the transport unit test, not container-runtime parity.
+- [x] Optional/missing tools. Missing `psql` produced the documented explicit
+  prerequisite error before setup could proceed. Explicit PATH-isolation checks confirmed missing Prex, watcher and Mailpit
+  fail before service startup; unverified Prex versions fail closed.
+  Two email profiles delivered synthetic `probe@forumkit.invalid` jobs through
+  Mailer gRPC into separate Mailpit databases; each peer inbox count stayed
+  unchanged. `probe@example.invalid` was rejected by the native sink.
+
+The second worktree was then cleaned using its exact `delete-<id>` confirmation.
+Its two databases, four roles and local state were removed. The first worktree's
+inbox remained reachable with HTTP 200, its databases remained, and the shared
+PostgreSQL process still served queries. The first worktree was stopped with
+`down-all`; its synthetic data and logs remain for inspection.
+
+The first cold Rust workspace build took 7m03s with one Cargo job. For the second
+worktree, build outputs were copied with independent copy-on-write files before
+recompiling path-dependent crates; no writable target directory was shared.
+A measured successful warm `dev` invocation took 7.88 seconds wall time and its
+command process tree reported maximum RSS 71,072 KiB. That RSS is for the startup
+command, not the detached running stack. The retained target directory after
+builds/checks/tests was about 1.5 GiB. These host measurements are observations,
+not performance guarantees or a benchmark of simultaneous cold builds.
+
+Reproduce against two explicitly prepared synthetic worktrees:
+
+```sh
+bun test tests/local-dev
+bun tests/local-dev/acceptance.ts <root-a> <root-b>
+# Run from root-a; stops/restarts root-a and temporarily edits/restores probe files:
+bun tests/local-dev/lifecycle.ts <root-b> --synthetic-local-only
+# Switch both worktrees to dev email first:
+bun tests/local-dev/mail.ts <root-a> <root-b>
+just check
+```
+
+The tests require the explicit local prerequisite PATH in each shell. Local
+acceptance output, service logs and timings are ignored under `.local-dev/`.
+The queue/object helpers remain standalone adapters, Solver remains unimplemented,
+OIDC remains unconfigured, and observability remains optional. These are service
+foundation limits, not claims of production readiness. No files outside the
+FK-003B ownership list were changed, and the root Justfile integration remains a
+separate change as requested.
