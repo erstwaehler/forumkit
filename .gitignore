@@ -19,3 +19,6 @@ infrastructure/opentofu/**/.terraform/
 infrastructure/opentofu/**/terraform.tfstate*
 infrastructure/opentofu/**/*.tfplan
 infrastructure/opentofu/**/terraform.rc
+
+# Native worktree state, credentials, caches and evidence
+.local-dev/

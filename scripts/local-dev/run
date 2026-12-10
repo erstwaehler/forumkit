@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+set -euo pipefail
+root=$(git -C "$(dirname "$0")" rev-parse --show-toplevel)
+cd "$root"
+command -v bun >/dev/null || { echo 'Bun 1.4.4 is required.' >&2; exit 2; }
+command -v flock >/dev/null || { echo 'util-linux flock is required.' >&2; exit 2; }
+umask 077
+mkdir -p .local-dev
+chmod 700 .local-dev
+case "${1:-help}" in
+  list|status|logs|doctor|help) exec bun --no-env-file scripts/local-dev/cli.ts "$@" ;;
+  *) exec flock --nonblock --conflict-exit-code 73 .local-dev/operation.lock bun --no-env-file scripts/local-dev/cli.ts "$@" ;;
+esac
