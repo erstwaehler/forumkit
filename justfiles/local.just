@@ -2,8 +2,9 @@
 set working-directory := '..'
 set dotenv-load := false
 
-local-setup:
-    scripts/local-dev/run setup
+# Optional flags: --reconfigure-admin (replace saved admin settings from FK_LOCAL_PG*), --rotate-secrets
+local-setup *flags:
+    scripts/local-dev/run setup {{flags}}
 
 dev service='stack':
     scripts/local-dev/run dev {{quote(service)}}

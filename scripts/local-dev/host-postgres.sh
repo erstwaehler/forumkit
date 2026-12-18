@@ -2,8 +2,24 @@
 # Explicit opt-in host prerequisite, never called by local-setup or dev.
 set -euo pipefail
 umask 077
+# An empty XDG_STATE_HOME is unset, exactly as in the runner. Overrides must be absolute.
+state_home="${XDG_STATE_HOME:-}"
+if [ -z "$state_home" ]; then
+  [ -n "${HOME:-}" ] && [ "${HOME#/}" != "$HOME" ] || { echo 'HOME must be an absolute path.' >&2; exit 2; }
+  state_home="$HOME/.local/state"
+fi
+[ "${state_home#/}" != "$state_home" ] || { echo 'XDG_STATE_HOME must be an absolute path.' >&2; exit 2; }
+base="$state_home/forumkit/postgres"
+# The socket directory is written into postgresql.conf, passed to libpq and accepted by the runner.
+# All three agree on one conservative character set and Unix socket path length, checked before
+# anything is created.
+case "$base/socket" in
+  *[!A-Za-z0-9._+/-]*|*//*|*/./*|*/../*)
+    echo 'Unsupported PostgreSQL socket path: use letters, digits and . _ + - / only (no spaces or quotes); set XDG_STATE_HOME elsewhere.' >&2
+    exit 2 ;;
+esac
+[ "${#base}" -le 85 ] || { echo 'PostgreSQL socket path is too long for a Unix socket; set a shorter XDG_STATE_HOME.' >&2; exit 2; }
 command -v initdb >/dev/null || { echo 'Install PostgreSQL 17 tools explicitly; see local-development.md.' >&2; exit 2; }
-base="${XDG_STATE_HOME:-$HOME/.local/state}/forumkit/postgres"
 mkdir -p "$base/socket"
 chmod 700 "$base" "$base/socket"
 case "${1:-}" in

@@ -1,39 +1,54 @@
-import { readdir, readFile, realpath, rm } from 'node:fs/promises';
-import { join } from 'node:path';
-import { Effect } from 'effect';
+import { readdir, readFile, realpath, rm, stat } from 'node:fs/promises';
+import { isAbsolute, join } from 'node:path';
+import { Effect, Exit } from 'effect';
 import { adminSql, bootstrap } from './database';
 import { waitHttp } from './graph';
 import {
+  appHost,
   baseEnvironment,
   type Credentials,
+  cacheDirectory,
+  credentialsFile,
   databaseName,
   databaseUrl,
+  forumkitStateRoot,
   instanceId,
+  legacyStateDirectory,
   localHost,
+  localPort,
+  lockFile,
+  metadataFile,
   ownedSession,
   registryDirectory,
   roleName,
   type Session,
   secret,
   sessionEndpoints,
-  stateDirectory,
+  type Target,
+  targetFor,
 } from './model';
+import { command, execute, json, type ProcessRecord, save, task, verifiedProcess } from './runtime';
+import { startSession } from './startup';
 import {
-  command,
-  directory,
-  json,
-  type ProcessRecord,
-  save,
-  task,
-  verifiedProcess,
-} from './runtime';
+  ensureStateTree,
+  legacyCredentialsPresent,
+  markSetup,
+  migrateLegacyState,
+  requireSetup,
+} from './state';
 
+// Trust model: this file is the controller. It only ever executes the code of the worktree the
+// operator invoked. Other worktrees are lifecycle targets, identified by a validated registry
+// entry and operated on with this controller's logic, never by running their checked-out scripts.
 const root = await realpath(process.cwd());
-const id = instanceId(root);
-const state = stateDirectory(root);
+const self = targetFor(root);
+const { id } = self;
 const registry = registryDirectory();
-const credentialsPath = join(state, 'credentials.json');
-const metadataPath = join(state, 'instance.json');
+const PEER_BUSY = 73;
+const PEER_CONFLICT = 74;
+
+class OwnershipConflict extends Error {}
+
 type Metadata = {
   version: 1;
   root: string;
@@ -44,27 +59,33 @@ type Metadata = {
   startedAt: string;
   phase: 'starting' | 'running' | 'stopped' | 'failed';
 };
-const load = () =>
+const load = (t: Target) =>
   Effect.gen(function* () {
-    const c = yield* json<Credentials>(credentialsPath);
-    if (c.version !== 1 || c.root !== root || c.id !== id)
+    const c = yield* json<Credentials>(credentialsFile(t));
+    if (c.version !== 2 || c.root !== t.root || c.id !== t.id)
       return yield* Effect.fail(
         new Error('Worktree configuration mismatch; run setup in its canonical root'),
       );
-    localHost(c.admin.host);
+    yield* Effect.try(() => {
+      localHost(c.admin.host);
+      localPort(c.admin.port);
+      appHost(c.app.host);
+    });
     return c;
   });
-const prex = (...args: string[]) => command(['prex', ...args], { timeout: 195_000 });
-const sessions = () =>
+// Prex list/stop address sessions by identifier and need no project directory. A neutral working
+// directory means no worktree's files are consulted when acting on its sessions.
+const prex = (...args: string[]) => command(['prex', ...args], { cwd: '/', timeout: 195_000 });
+const sessions = (t: Target) =>
   Effect.gen(function* () {
     const all = JSON.parse(yield* prex('list', '--json')) as unknown[];
-    return all.filter((s): s is Session => ownedSession(s, root, id)).map(sessionEndpoints);
+    return all.filter((s): s is Session => ownedSession(s, t.root, t.id)).map(sessionEndpoints);
   });
-const maybeMetadata = () =>
-  json<Metadata>(metadataPath).pipe(Effect.catch(() => Effect.succeed(undefined)));
+const maybeMetadata = (t: Target) =>
+  json<Metadata>(metadataFile(t)).pipe(Effect.catch(() => Effect.succeed(undefined)));
 const buildEnvironment = () => ({
   ...baseEnvironment(),
-  CARGO_TARGET_DIR: join(state, 'target'),
+  CARGO_TARGET_DIR: join(self.state, 'target'),
   CARGO_PROFILE_DEV_DEBUG: '0',
 });
 const doctor = () =>
@@ -91,53 +112,80 @@ const doctor = () =>
       console.info(`${tool}: ${version}`);
     }
   });
-const setup = () =>
+
+const newPasswords = (): Credentials['passwords'] => ({
+  core_app: secret(),
+  core_migrator: secret(),
+  identity_app: secret(),
+  identity_migrator: secret(),
+});
+// Administrative connection settings come from the environment (never from arguments) so they
+// are not visible in a process listing or shell history.
+const adminSettings = () => {
+  const host = localHost(
+    Bun.env['FK_LOCAL_PGHOST'] || join(forumkitStateRoot(), 'postgres/socket'),
+  );
+  const user = Bun.env['FK_LOCAL_PGUSER'] || Bun.env['USER'] || '';
+  if (!user) throw new Error('Set FK_LOCAL_PGUSER to the PostgreSQL administrator role');
+  return {
+    admin: {
+      host,
+      port: localPort(Bun.env['FK_LOCAL_PGPORT'] || '55432'),
+      user,
+      database: 'postgres',
+      ...(Bun.env['FK_LOCAL_PGPASSWORD'] ? { password: Bun.env['FK_LOCAL_PGPASSWORD'] } : {}),
+    },
+    // The application listener is separate from the admin socket. IPv4 loopback by default.
+    app: {
+      host: appHost(Bun.env['FK_LOCAL_APP_PGHOST'] || (host.startsWith('/') ? '127.0.0.1' : host)),
+    },
+  };
+};
+const setup = (flags: string[]) =>
   Effect.gen(function* () {
+    const unknown = flags.filter((f) => !['--reconfigure-admin', '--rotate-secrets'].includes(f));
+    if (unknown.length) return yield* Effect.fail(new Error('Unknown setup option'));
+    const reconfigure = flags.includes('--reconfigure-admin');
+    const rotate = flags.includes('--rotate-secrets');
     yield* doctor();
-    for (const folder of [
-      state,
-      join(state, 'objects/core'),
-      join(state, 'objects/solver'),
-      join(state, 'jobs'),
-      join(state, 'logs'),
-      join(state, 'processes'),
-      registry,
-    ])
-      yield* directory(folder);
-    if ((yield* sessions()).length)
+    yield* ensureStateTree(self);
+    if ((yield* sessions(self)).length)
       return yield* Effect.fail(new Error('Stop this worktree before setup/migrations'));
-    const existing = yield* task(() => Bun.file(credentialsPath).exists());
-    const c = existing
-      ? yield* load()
-      : ({
-          version: 1 as const,
+    const migrated = yield* migrateLegacyState(self);
+    if (migrated !== 'none')
+      console.info(
+        `Earlier credentials inside the worktree were ${migrated === 'migrated' ? 'moved to private state and ' : ''}removed.`,
+      );
+    const existing = yield* task(() => Bun.file(credentialsFile(self)).exists());
+    let c: Credentials = existing
+      ? yield* load(self)
+      : {
+          version: 2,
           root,
           id,
-          admin: {
-            host: localHost(Bun.env['FK_LOCAL_PGHOST'] ?? join(registry, 'postgres/socket')),
-            port: Bun.env['FK_LOCAL_PGPORT'] ?? '55432',
-            user: Bun.env['FK_LOCAL_PGUSER'] ?? Bun.env['USER'] ?? '',
-            database: 'postgres',
-            ...(Bun.env['FK_LOCAL_PGPASSWORD'] ? { password: Bun.env['FK_LOCAL_PGPASSWORD'] } : {}),
-          },
-          passwords: {
-            core_app: secret(),
-            core_migrator: secret(),
-            identity_app: secret(),
-            identity_migrator: secret(),
-          },
+          ...adminSettings(),
+          passwords: newPasswords(),
           authSecret: secret(),
-        } satisfies Credentials);
-    if (!/^\d+$/.test(c.admin.port))
-      return yield* Effect.fail(new Error('Invalid local PostgreSQL port'));
-    yield* save(credentialsPath, c);
+        };
+    if (existing && reconfigure) {
+      // Replace only the connection settings. Generated role passwords and the auth secret stay.
+      c = { ...c, ...adminSettings() };
+    } else if (existing && Bun.env['FK_LOCAL_PGPASSWORD']) {
+      console.warn(
+        'Saved admin settings were kept; FK_LOCAL_PG* values are ignored without --reconfigure-admin.',
+      );
+    }
+    if (rotate) c = { ...c, passwords: newPasswords(), authSecret: secret() };
+    // Setup is incomplete until both databases migrate. A failure at any point stays retryable.
+    yield* save(credentialsFile(self), c);
+    yield* markSetup(self, 'incomplete');
     yield* command(['bun', 'install', '--frozen-lockfile']);
     yield* bootstrap(c);
     yield* command(['cargo', 'build', '--locked', '-p', 'forumkit-core'], {
       env: buildEnvironment(),
       timeout: 1_800_000,
     });
-    yield* command([join(state, 'target/debug/forumkit-core'), 'migrate'], {
+    yield* command([join(self.state, 'target/debug/forumkit-core'), 'migrate'], {
       env: {
         ...baseEnvironment(),
         CORE_MIGRATION_DATABASE_URL: databaseUrl(c, 'core', 'migrator'),
@@ -152,22 +200,30 @@ const setup = () =>
         TRUSTED_ORIGIN: 'http://127.0.0.1:3000',
       },
     });
+    yield* markSetup(self, 'complete');
     yield* save(join(registry, `${id}.json`), { version: 1, root, id });
     console.info(
       `Setup complete: ${id}. Migrations run only by setup. Start: scripts/local-dev/run dev`,
     );
   });
-const recoverProcesses = () =>
+const recoverProcesses = (t: Target) =>
   Effect.gen(function* () {
-    const files = yield* task(() => readdir(join(state, 'processes'))).pipe(
-      Effect.catch(() => Effect.succeed([])),
-    );
+    const records = join(t.state, 'processes');
+    const read = Effect.gen(function* () {
+      const files = yield* task(() => readdir(records)).pipe(
+        Effect.catch(() => Effect.succeed([])),
+      );
+      const result: ProcessRecord[] = [];
+      for (const file of files.filter((f) => f.endsWith('.json'))) {
+        const record = yield* json<ProcessRecord>(join(records, file)).pipe(
+          Effect.catch(() => Effect.succeed(undefined)),
+        );
+        if (record && record.root === t.root && record.group > 1) result.push(record);
+      }
+      return result;
+    });
     const groups = new Set<number>();
-    for (const file of files.filter((f) => f.endsWith('.json'))) {
-      const record = yield* json<ProcessRecord>(join(state, 'processes', file));
-      if (record.root === root && record.group > 1 && (yield* verifiedProcess(record)))
-        groups.add(record.group);
-    }
+    for (const record of yield* read) if (yield* verifiedProcess(record)) groups.add(record.group);
     for (const group of groups) {
       yield* Effect.sync(() => {
         try {
@@ -178,17 +234,13 @@ const recoverProcesses = () =>
     // Recheck identity before escalating, never act on a recycled PID or unverified group.
     for (let attempt = 0; groups.size && attempt < 20; attempt++) {
       let alive = false;
-      for (const file of files.filter((f) => f.endsWith('.json'))) {
-        const record = yield* json<ProcessRecord>(join(state, 'processes', file));
-        if (record.root === root && groups.has(record.group) && (yield* verifiedProcess(record)))
-          alive = true;
-      }
+      for (const record of yield* read)
+        if (groups.has(record.group) && (yield* verifiedProcess(record))) alive = true;
       if (!alive) break;
       yield* Effect.sleep(500);
     }
-    for (const file of files.filter((f) => f.endsWith('.json'))) {
-      const record = yield* json<ProcessRecord>(join(state, 'processes', file));
-      if (record.root === root && groups.has(record.group) && (yield* verifiedProcess(record))) {
+    for (const record of yield* read) {
+      if (groups.has(record.group) && (yield* verifiedProcess(record))) {
         yield* Effect.sync(() => {
           try {
             process.kill(-record.group, 'SIGKILL');
@@ -197,25 +249,28 @@ const recoverProcesses = () =>
       }
     }
   });
-const down = () =>
+const down = (t: Target) =>
   Effect.gen(function* () {
-    const ownership = yield* maybeMetadata();
-    for (const s of yield* sessions()) {
+    const ownership = yield* maybeMetadata(t);
+    for (const s of yield* sessions(t)) {
       let recorded =
-        ownership?.root === root && ownership.id === id && ownership.session?.id === s.id;
+        ownership?.root === t.root && ownership.id === t.id && ownership.session?.id === s.id;
       if (
         !recorded &&
-        ownership?.root === root &&
-        ownership.id === id &&
+        ownership?.root === t.root &&
+        ownership.id === t.id &&
         ownership.phase === 'starting'
       ) {
-        const files = yield* task(() => readdir(join(state, 'processes'))).pipe(
+        const files = yield* task(() => readdir(join(t.state, 'processes'))).pipe(
           Effect.catch(() => Effect.succeed([])),
         );
         for (const file of files.filter((f) => f.endsWith('.json'))) {
-          const record = yield* json<ProcessRecord>(join(state, 'processes', file));
+          const record = yield* json<ProcessRecord>(join(t.state, 'processes', file)).pipe(
+            Effect.catch(() => Effect.succeed(undefined)),
+          );
           if (
-            record.root === root &&
+            record &&
+            record.root === t.root &&
             record.token === ownership.token &&
             (yield* verifiedProcess(record))
           )
@@ -224,33 +279,41 @@ const down = () =>
       }
       if (!recorded)
         return yield* Effect.fail(
-          new Error(
+          new OwnershipConflict(
             `Session ${s.id} is named like ForumKit but has no matching ownership record; it was not stopped.`,
           ),
         );
       yield* prex('stop', s.id, '--json');
     }
-    yield* recoverProcesses();
-    const meta = yield* maybeMetadata();
+    yield* recoverProcesses(t);
+    const meta = yield* maybeMetadata(t);
     if (meta) {
       meta.phase = 'stopped';
-      yield* save(metadataPath, meta);
+      yield* save(metadataFile(t), meta);
     }
-    console.info(`Stopped ForumKit ${id}; databases and shared PostgreSQL retained.`);
+    console.info(`Stopped ForumKit ${t.id}; databases and shared PostgreSQL retained.`);
   });
 const dev = (selection: string) =>
   Effect.gen(function* () {
     const profile = selection === 'web' ? 'stack' : selection;
     if (!['stack', 'core', 'identity', 'email', 'solver'].includes(profile))
       return yield* Effect.fail(new Error('Select stack, web, core, identity, email or solver'));
-    yield* load();
+    if (yield* legacyCredentialsPresent(self))
+      return yield* Effect.fail(
+        new Error(
+          'Credentials from an earlier runner are inside the worktree. Run setup to move them.',
+        ),
+      );
+    yield* load(self);
+    // Credentials alone are not enough: setup must have completed, including both migrations.
+    yield* requireSetup(self);
     yield* doctor();
-    const current = yield* sessions();
+    const current = yield* sessions(self);
     if (current.length)
       return yield* Effect.fail(
         new Error(`This worktree already runs session ${current[0]?.id}. Use down first.`),
       );
-    yield* recoverProcesses();
+    yield* recoverProcesses(self);
     if (['stack', 'core'].includes(profile)) {
       if (!Bun.which('cargo-watch'))
         return yield* Effect.fail(
@@ -290,53 +353,63 @@ const dev = (selection: string) =>
       startedAt: new Date().toISOString(),
       phase: 'starting',
     };
-    yield* save(metadataPath, metadata);
-    const output = yield* command(
-      ['prex', 'start', '--name', `forumkit-${id}-${profile}`, '--json', profile],
-      {
+    yield* save(metadataFile(self), metadata);
+    const markFailed = Effect.suspend(() => {
+      metadata.phase = 'failed';
+      return save(metadataFile(self), metadata);
+    });
+    const session = yield* startSession<Session>({
+      start: command(['prex', 'start', '--name', `forumkit-${id}-${profile}`, '--json', profile], {
         env: { ...baseEnvironment(), FK_LOCAL_TOKEN: metadata.token, FK_LOCAL_ROOT: root },
         timeout: 195_000,
+      }),
+      verify: (output) => {
+        try {
+          const value: unknown = JSON.parse(output);
+          return ownedSession(value, root, id) ? sessionEndpoints(value) : undefined;
+        } catch {
+          return undefined;
+        }
       },
-    ).pipe(
-      Effect.onError(() =>
+      commit: (mapped) =>
         Effect.gen(function* () {
-          yield* down();
-          metadata.phase = 'failed';
-          yield* save(metadataPath, metadata);
+          metadata.session = mapped;
+          metadata.phase = 'running';
+          yield* save(metadataFile(self), metadata);
+          for (const endpoint of mapped.urls) {
+            if (endpoint.name === 'web') yield* waitHttp(`${endpoint.local}/`);
+            if (endpoint.name === 'identity') yield* waitHttp(`${endpoint.local}/readyz`);
+          }
+          if (['stack', 'core'].includes(profile)) {
+            const health = mapped.urls.find((u) => u.name === 'core');
+            if (health) yield* waitHttp(`${health.local}/readyz`);
+          }
+        }),
+      // Only the verified session this invocation created, whatever the metadata file says.
+      stopExact: (sessionId) =>
+        Effect.gen(function* () {
+          const stopped = yield* Effect.exit(prex('stop', sessionId, '--json'));
+          const recovered = yield* Effect.exit(recoverProcesses(self));
+          yield* Effect.exit(markFailed);
+          if (Exit.isFailure(stopped)) return yield* Effect.fail(new Error('Session stop failed'));
+          if (Exit.isFailure(recovered))
+            return yield* Effect.fail(new Error('Process recovery failed'));
+        }),
+      stopUnverified: Effect.gen(function* () {
+        yield* down(self);
+        yield* markFailed;
+      }),
+      report: (message) => console.error(message),
+    }).pipe(
+      Effect.tapError(() =>
+        Effect.sync(() =>
           console.error(
-            `Startup failed; inspect ${join(state, 'logs')} and the Prex log reported above.`,
-          );
-        }).pipe(
-          Effect.catch(() =>
-            Effect.sync(() =>
-              console.error('Startup recovery failed; run down and inspect the worktree logs.'),
-            ),
+            `Startup failed; inspect ${join(self.state, 'logs')} and the Prex log reported above.`,
           ),
         ),
       ),
     );
-    const session: unknown = JSON.parse(output);
-    if (!ownedSession(session, root, id))
-      return yield* Effect.fail(
-        new Error(
-          'Prex session identity or endpoint policy mismatch; inspect local state before proceeding',
-        ),
-      );
-    const mappedSession = sessionEndpoints(session);
-    metadata.session = mappedSession;
-    metadata.phase = 'running';
-    yield* save(metadataPath, metadata);
-    const web = mappedSession.urls.find((u) => u.name === 'web');
-    yield* Effect.gen(function* () {
-      for (const endpoint of mappedSession.urls) {
-        if (endpoint.name === 'web') yield* waitHttp(`${endpoint.local}/`);
-        if (endpoint.name === 'identity') yield* waitHttp(`${endpoint.local}/readyz`);
-      }
-      if (['stack', 'core'].includes(profile)) {
-        const health = mappedSession.urls.find((u) => u.name === 'core');
-        if (health) yield* waitHttp(`${health.local}/readyz`);
-      }
-    }).pipe(Effect.onError(() => down().pipe(Effect.ignore)));
+    const web = session.urls.find((u) => u.name === 'web');
     console.info(
       JSON.stringify({
         version: 1,
@@ -345,53 +418,66 @@ const dev = (selection: string) =>
         profile,
         sessionId: session.id,
         previewUrl: web?.local ?? null,
-        endpoints: mappedSession.urls,
-        logs: join(state, 'logs'),
+        endpoints: session.urls,
+        logs: join(self.state, 'logs'),
         startedAt: session.startedAt,
       }),
     );
   });
-const status = () =>
+const statusOf = (t: Target) =>
   Effect.gen(function* () {
-    const meta = yield* maybeMetadata();
-    const live = yield* sessions();
-    console.info(
-      JSON.stringify({
-        version: 1,
-        id,
-        root,
-        state: live.length
-          ? 'running'
-          : meta?.phase === 'stopped'
-            ? 'stopped'
-            : meta
-              ? 'stale'
-              : 'not-started',
-        sessions: live,
-        logs: join(state, 'logs'),
-      }),
-    );
+    const meta = yield* maybeMetadata(t);
+    const live = yield* sessions(t);
+    return {
+      version: 1,
+      id: t.id,
+      root: t.root,
+      state: live.length
+        ? 'running'
+        : meta?.phase === 'stopped'
+          ? 'stopped'
+          : meta
+            ? 'stale'
+            : 'not-started',
+      sessions: live,
+      logs: join(t.state, 'logs'),
+    };
   });
-const list = () =>
+
+type RegistryEntry = { version: number; root: string; id: string };
+/**
+ * Registry files are untrusted input. An entry becomes a target only if it names a canonical,
+ * existing directory whose derived instance key matches. Its state path is recomputed, never read.
+ */
+const registered = () =>
   Effect.gen(function* () {
     const entries = yield* task(() => readdir(registry)).pipe(
       Effect.catch(() => Effect.succeed([])),
     );
+    const targets: Target[] = [];
     for (const file of entries.filter((f) => /^[a-f0-9]{24}\.json$/.test(f))) {
-      const entry = yield* json<{ root: string; id: string }>(join(registry, file));
-      const canonicalId = yield* Effect.try(() => instanceId(entry.root)).pipe(
+      const entryId = file.slice(0, 24);
+      const entry = yield* json<RegistryEntry>(join(registry, file)).pipe(
         Effect.catch(() => Effect.succeed(undefined)),
       );
-      if (canonicalId !== entry.id) {
-        console.error(`Skipped missing or moved worktree ${entry.id}`);
+      const valid = yield* task(async () => {
+        if (entry?.version !== 1 || entry.id !== entryId) return false;
+        if (typeof entry.root !== 'string' || !isAbsolute(entry.root)) return false;
+        if ((await realpath(entry.root)) !== entry.root) return false;
+        if (!(await stat(entry.root)).isDirectory()) return false;
+        return instanceId(entry.root) === entry.id;
+      }).pipe(Effect.catch(() => Effect.succeed(false)));
+      if (!entry || !valid) {
+        console.error(`Skipped invalid, missing or moved worktree ${entryId}`);
         continue;
       }
-      console.info(
-        yield* command(['bun', '--no-env-file', 'scripts/local-dev/cli.ts', 'status'], {
-          cwd: entry.root,
-        }),
-      );
+      targets.push(targetFor(entry.root));
     }
+    return targets;
+  });
+const list = () =>
+  Effect.gen(function* () {
+    for (const t of yield* registered()) console.info(JSON.stringify(yield* statusOf(t)));
   });
 const clean = (confirmation: string | undefined) =>
   Effect.gen(function* () {
@@ -399,73 +485,181 @@ const clean = (confirmation: string | undefined) =>
       return yield* Effect.fail(
         new Error(`Destructive cleanup requires: scripts/local-dev/run clean delete-${id}`),
       );
-    const c = yield* load();
-    yield* down();
+    const c = yield* load(self);
+    yield* down(self);
     for (const service of ['core', 'identity'] as const) {
       yield* adminSql(
         c,
         `DROP DATABASE IF EXISTS ${databaseName(c, service)} WITH (FORCE);\nDROP ROLE IF EXISTS ${roleName(c, service, 'app')};\nDROP ROLE IF EXISTS ${roleName(c, service, 'migrator')};`,
       );
     }
-    yield* task(() => rm(state, { recursive: true, force: true }));
+    yield* task(() => rm(self.state, { recursive: true, force: true }));
+    yield* task(() => rm(cacheDirectory(root), { recursive: true, force: true }));
+    yield* task(() => rm(legacyStateDirectory(root), { recursive: true, force: true }));
     yield* task(() => rm(join(registry, `${id}.json`), { force: true }));
     console.info(`Cleaned only ${id}`);
   });
+
+type DownResult = 'stopped' | 'busy' | 'conflict' | 'failed';
+/**
+ * Stops every registered worktree with this controller's own code. A peer is stopped by running
+ * this same file as a subprocess under the peer's private lock, selected by validated identifier,
+ * so nothing from the peer's current checkout is ever executed. One busy or failing peer never
+ * prevents the others from being attempted, and no lock is removed.
+ */
 const downAll = () =>
   Effect.gen(function* () {
-    const entries = yield* task(() => readdir(registry)).pipe(
-      Effect.catch(() => Effect.succeed([])),
-    );
-    for (const file of entries.filter((f) => /^[a-f0-9]{24}\.json$/.test(f))) {
-      const entry = yield* json<{ root: string; id: string }>(join(registry, file));
-      const canonicalId = yield* Effect.try(() => instanceId(entry.root)).pipe(
-        Effect.catch(() => Effect.succeed(undefined)),
-      );
-      if (canonicalId !== entry.id) {
-        console.error(`Skipped missing or moved worktree ${entry.id}`);
+    const results: { id: string; result: DownResult }[] = [];
+    for (const t of yield* registered()) {
+      if (t.id === id) {
+        const result = yield* down(self).pipe(
+          Effect.match({
+            onSuccess: (): DownResult => 'stopped',
+            onFailure: (error): DownResult =>
+              error instanceof OwnershipConflict ? 'conflict' : 'failed',
+          }),
+        );
+        results.push({ id: t.id, result });
         continue;
       }
-      if (entry.root === root) yield* down();
-      else yield* command(['scripts/local-dev/run', 'down'], { cwd: entry.root });
+      const outcome = yield* Effect.exit(
+        execute(
+          [
+            'flock',
+            '--nonblock',
+            '--conflict-exit-code',
+            String(PEER_BUSY),
+            lockFile(t),
+            process.execPath,
+            '--no-env-file',
+            import.meta.path,
+            '__down-target',
+            t.id,
+          ],
+          {
+            cwd: root,
+            env: { ...baseEnvironment(), FK_LOCAL_LOCK_HELD: '1' },
+            timeout: 400_000,
+            quiet: false,
+          },
+        ),
+      );
+      const code = Exit.isSuccess(outcome) ? outcome.value.code : -1;
+      if (Exit.isSuccess(outcome) && outcome.value.stdout.trim())
+        console.info(outcome.value.stdout.trim());
+      results.push({
+        id: t.id,
+        result:
+          code === 0
+            ? 'stopped'
+            : code === PEER_BUSY
+              ? 'busy'
+              : code === PEER_CONFLICT
+                ? 'conflict'
+                : 'failed',
+      });
     }
+    console.info(JSON.stringify({ version: 1, results }));
+    for (const entry of results)
+      if (entry.result !== 'stopped') console.error(`Not stopped: ${entry.id} (${entry.result})`);
+    if (results.some((r) => r.result === 'failed' || r.result === 'conflict')) process.exitCode = 1;
+    else if (results.some((r) => r.result === 'busy')) process.exitCode = PEER_BUSY;
+  });
+const downTarget = (targetId: string | undefined) =>
+  Effect.gen(function* () {
+    const target = (yield* registered()).find((t) => t.id === targetId);
+    if (!target) return yield* Effect.fail(new Error('Unknown registered worktree'));
+    yield* down(target).pipe(
+      Effect.catch((error) =>
+        error instanceof OwnershipConflict
+          ? Effect.sync(() => {
+              console.error(error.message);
+              process.exitCode = PEER_CONFLICT;
+            })
+          : Effect.fail(error),
+      ),
+    );
   });
 const logs = () =>
   Effect.gen(function* () {
-    const files = yield* task(() => readdir(join(state, 'logs')));
+    const files = yield* task(() => readdir(join(self.state, 'logs')));
     for (const file of files.filter((f) => f.endsWith('.log'))) {
       console.info(`--- ${file} ---`);
-      const content = yield* task(() => readFile(join(state, 'logs', file), 'utf8'));
+      const content = yield* task(() => readFile(join(self.state, 'logs', file), 'utf8'));
       console.info(content.split('\n').slice(-80).join('\n'));
     }
   });
-const [action = 'help', argument] = Bun.argv.slice(2);
+
+const [action = 'help', ...rest] = Bun.argv.slice(2);
+const argument = rest[0];
+// Mutating actions hold this worktree's private lock for their whole run. The lock lives in
+// the private state tree. flock releases it when the process exits, so a crash leaves no stale lock.
+const MUTATING = new Set(['setup', 'dev', 'down', 'clean', 'down-all']);
+const controller = new AbortController();
+for (const signal of ['SIGINT', 'SIGTERM'] as const) process.once(signal, () => controller.abort());
 try {
+  if (MUTATING.has(action) && Bun.env['FK_LOCAL_LOCK_HELD'] !== '1') {
+    await Effect.runPromise(ensureStateTree(self));
+    const child = Bun.spawn(
+      [
+        'flock',
+        '--nonblock',
+        '--conflict-exit-code',
+        String(PEER_BUSY),
+        lockFile(self),
+        process.execPath,
+        '--no-env-file',
+        import.meta.path,
+        ...Bun.argv.slice(2),
+      ],
+      {
+        stdin: 'inherit',
+        stdout: 'inherit',
+        stderr: 'inherit',
+        env: { ...Bun.env, FK_LOCAL_LOCK_HELD: '1' } as Record<string, string>,
+      },
+    );
+    for (const signal of ['SIGINT', 'SIGTERM'] as const)
+      process.once(signal, () => child.kill(signal));
+    const code = await child.exited;
+    if (code === PEER_BUSY)
+      console.error('Another local runner operation holds this worktree lock; try again later.');
+    process.exit(code);
+  }
   const effect =
     action === 'setup'
-      ? setup()
+      ? setup(rest)
       : action === 'dev'
         ? dev(argument ?? 'stack')
         : action === 'down'
-          ? down()
+          ? down(self)
           : action === 'clean'
             ? clean(argument)
             : action === 'list'
               ? list()
               : action === 'status'
-                ? status()
+                ? statusOf(self).pipe(Effect.map((s) => console.info(JSON.stringify(s))))
                 : action === 'logs'
                   ? logs()
                   : action === 'doctor'
                     ? doctor()
                     : action === 'down-all'
                       ? downAll()
-                      : Effect.sync(() =>
-                          console.info(
-                            'Usage: scripts/local-dev/run setup|dev [web|core|identity|email|solver]|status|list|logs|down|clean delete-<id>|down-all|doctor',
-                          ),
-                        );
-  await Effect.runPromise(effect);
+                      : action === '__down-target'
+                        ? downTarget(argument)
+                        : Effect.sync(() =>
+                            console.info(
+                              'Usage: scripts/local-dev/run setup [--reconfigure-admin] [--rotate-secrets]|dev [web|core|identity|email|solver]|status|list|logs|down|clean delete-<id>|down-all|doctor',
+                            ),
+                          );
+  await Effect.runPromise(effect, { signal: controller.signal });
 } catch (error) {
-  console.error(error instanceof Error ? error.message : 'Local runner failed');
-  process.exitCode = 1;
+  console.error(
+    controller.signal.aborted
+      ? 'Interrupted; child processes were stopped.'
+      : error instanceof Error
+        ? error.message
+        : 'Local runner failed',
+  );
+  process.exitCode = controller.signal.aborted ? 130 : 1;
 }

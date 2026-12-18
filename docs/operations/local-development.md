@@ -4,7 +4,9 @@
 
 The native runner uses one host PostgreSQL server and separate databases, roles,
 credentials, build outputs, Vite caches, objects and logs for every canonical Git
-worktree root. The instance key is the first 24 hex digits of SHA-256 of that root.
+worktree root. Generated secrets, admin connection settings, locks and runtime
+state live in a private XDG state tree, never inside a worktree (see
+[Local state and credentials](#local-state-and-credentials)). The instance key is the first 24 hex digits of SHA-256 of that root.
 Branch renames do not change the key. Moving a worktree creates a new instance;
 clean its old resources before moving it. Use synthetic data only.
 
@@ -49,18 +51,90 @@ peer socket authentication for the current Unix user, and SCRAM TCP passwords.
 It never stops PostgreSQL. Do not initialize a second cluster for each worktree.
 For an existing local server, explicitly set `FK_LOCAL_PGHOST`,
 `FK_LOCAL_PGPORT`, `FK_LOCAL_PGUSER`, and, if required, `FK_LOCAL_PGPASSWORD`
-before the first setup. Only an absolute socket directory, `127.0.0.1`, or `::1`
-is accepted. The server must report loopback-only listen addresses. Admin
-connection details are saved in the owner-only worktree configuration. They are
-local development credentials, never cloud credentials. Use a host where the
-admin may create roles/databases, and do not point this tool at production data.
-Socket admin connections still require the same server to accept app passwords
-on loopback TCP at the configured port.
+before the first setup. `FK_LOCAL_PGHOST` is exactly one absolute socket directory
+(letters, digits and `. _ + - /`, at most 92 characters, no trailing slash) or
+exactly `127.0.0.1` or `::1`. Comma-separated host lists, remote names,
+`localhost`, URL fragments, quotes and spaces are rejected. Inherited `PG*`
+variables, `~/.pgpass` and the service file are ignored: the runner builds the
+environment for every `psql` call itself. The server must report loopback-only
+listen addresses. Admin connection details are saved in the owner-only state
+tree. They are local development credentials, never cloud credentials. Use a
+host where the admin may create roles/databases, and do not point this tool at
+production data.
+
+The admin connection and the application listener are separate settings. Generated
+roles always connect over loopback TCP at the admin port, to `127.0.0.1` by
+default. A socket-admin setup against a server that serves only `::1` sets
+`FK_LOCAL_APP_PGHOST=::1`. Setup refuses the host before any DDL if the server's
+`listen_addresses` does not cover that address.
 
 Setup installs locked Bun dependencies, creates/reconciles the four restricted
-roles and two databases, revokes PUBLIC database/schema rights, then runs Core
-and Better Auth migrations separately. It is repeatable and retains credentials.
-Stop the worktree before rerunning migrations. Startup never runs migrations.
+roles and two databases, revokes PUBLIC database/schema rights, verifies password
+enforcement, then runs Core and Better Auth migrations separately. It is repeatable
+and retains credentials. Stop the worktree before rerunning migrations. Startup
+never runs migrations.
+
+Role passwords are never sent to PostgreSQL. Each role is provisioned with a
+SCRAM-SHA-256 verifier computed by the runner (PBKDF2-HMAC-SHA-256, RFC 5802/7677;
+see `scripts/local-dev/scram.ts`), so `log_statement = ddl` or `all` cannot capture
+a password. Inside the role transaction the runner also turns statement logging off
+for that transaction when the admin role is allowed to (it is for a superuser).
+Where it is not, the verifier may be logged. A verifier cannot log in, but it allows
+offline guessing, so treat server logs as sensitive. Verifiers are redacted from
+runner diagnostics.
+
+Setup then connects as each generated role over the application listener and
+requires three outcomes: the right password works, a wrong password is rejected by
+the server, and a missing password is rejected by the server. This tests the
+effective `pg_hba.conf` policy of the managed cluster and of any existing server,
+so a `trust` rule (or anything else that lets a wrong password connect) fails setup
+with a message that names the cause and the roles are set to `NOLOGIN` until a
+corrected setup succeeds. The runner never edits a server's authentication rules.
+
+### Local state and credentials
+
+State root: `$XDG_STATE_HOME/forumkit`. An empty or unset `XDG_STATE_HOME` means
+`~/.local/state`; an override must be absolute. This is the same rule the
+host PostgreSQL helper uses. Layout:
+
+| Path | Content |
+| --- | --- |
+| `instances/<id>/credentials.json` | Admin settings, generated role passwords, Better Auth secret. Mode 0600. |
+| `instances/<id>/setup.json` | Setup completion marker, separate from credentials. |
+| `instances/<id>/{instance.json,processes,logs,objects,jobs,target,operation.lock}` | Runtime state, build output and the per-worktree lock. |
+| `registry/<id>.json` | Canonical worktree root for `list` and `down-all`. |
+| `postgres/` | Optional managed cluster from `host-postgres.sh`. |
+
+The Vite cache is rebuildable and lives in `$XDG_CACHE_HOME/forumkit` instead, so
+Vite can serve it while the state tree stays unservable. Directories are created
+mode 0700 through no-follow handles and rejected if they are symlinks or owned by
+someone else. State files are written atomically (exclusive temporary file, fsync,
+rename) and are read only if they are private regular files owned by the current
+user. Setup refuses a state root that is inside, or contains, any worktree of this
+repository. The Vite configuration additionally denies `credentials.json`,
+`setup.json`, `instance.json`, `operation.lock`, `.local-dev/**` and the whole state
+tree. Defense in depth only: credentials are not placed under any served root.
+
+Earlier revisions stored these files under `.local-dev/<id>` in the worktree, where
+Vite's file serving could reach them. Run `scripts/local-dev/run setup` once. It
+moves a valid, private, matching `credentials.json` to the state tree (marking
+setup incomplete so it runs again), deletes the in-worktree copies and process
+records, and rejects anything that is a symlink, group/world readable, for another
+worktree, or has an unsupported admin host. `dev` refuses to start while
+credentials remain in the worktree. Build output and logs left in `.local-dev/<id>`
+hold no credentials; delete them when convenient. Rotate any credential that a
+Vite dev server of the earlier revision could have served.
+
+`scripts/local-dev/run setup` is retryable. It writes credentials, marks setup
+incomplete, provisions and verifies the databases, migrates both, and only then
+marks setup complete. `dev` requires the completed marker, so credentials left by a
+failed setup never start a session. To correct saved admin settings (for example a
+wrong password or port) without regenerating anything, set the new `FK_LOCAL_PG*`
+values in the environment and run `setup --reconfigure-admin`. Generated role
+passwords and the Better Auth secret are kept. Without that flag, saved settings win
+and the runner says so. `setup --rotate-secrets` explicitly generates new role
+passwords and a new Better Auth secret and re-provisions the roles. Passwords are
+read only from the environment, never from arguments, and are never printed.
 
 Until the integration change imports these recipes into the root Justfile, use:
 
@@ -80,12 +154,14 @@ just --justfile justfiles/local.just dev-down-all
 The equivalent script actions are `setup`, `dev [stack|web|core|identity|email|solver]`,
 `list`, `logs`, `down`, `clean delete-<instance-id>`, and `down-all`.
 `status` emits JSON without secrets. `logs` prints the last 80 lines per service;
-use `tail -F .local-dev/<id>/logs/<service>.log` for continuous output. The default
+use `tail -F "${XDG_STATE_HOME:-$HOME/.local/state}"/forumkit/instances/<id>/logs/<service>.log` for continuous output. The default
 and `web` profiles start Web, Identity and Core. Selecting Core or Identity starts
 only that service. One profile may run per worktree at a time; stop it before
 switching to email or Solver. A same-worktree double start fails without touching
-the existing session. OS flock serializes mutations and releases on process exit,
-so a crash cannot leave a permanent stale runner lock.
+the existing session. OS flock serializes mutations through `operation.lock` in the
+private state tree and releases on process exit, so a crash cannot leave a permanent
+stale runner lock. Interrupting the runner (Ctrl-C, SIGTERM) stops the commands it
+started.
 
 Prex's documented interface is local CLI and TOML, verified against
 [configuration](https://prex.djl.foundation/docs/configuration/) and
@@ -110,7 +186,7 @@ Identity's callback base and trusted origin use the session's exact allocated
 ports. No actual OIDC provider or real school account is configured.
 
 Core uses cargo-watch with explicit service paths and `--no-vcs-ignores` to avoid scanning parent-worktree ignore rules; Identity uses Bun watch and Web uses Vite HMR. Each
-worktree owns `.local-dev/<id>/target` and `vite-cache`; dependency download and
+worktree owns `<state>/instances/<id>/target` and its Vite cache; dependency download and
 compiler caches may be shared, writable outputs may not. Cargo defaults to one
 build job and the dev profile with debug info disabled. Set `CARGO_BUILD_JOBS`
 explicitly on larger hosts. Rebuilds retain the database and do not run migrations.
@@ -119,14 +195,36 @@ Core is prebuilt before Prex's bounded readiness window. The runner waits for Co
 Prex retains its own private session log as well. Startup has a 195-second outer
 limit in addition to Prex's readiness and worker limits.
 
+Every child command has a timeout. On timeout or interruption the runner sends
+SIGTERM to the command's own process group, waits a bounded grace period,
+escalates to SIGKILL, and returns only after the child is reaped and its group is
+gone. A command that exits normally is never followed by a group kill, because it
+may deliberately have started a worker (a Prex session). If Prex starts a session
+but the following metadata write or readiness wait fails, the runner stops exactly
+the session whose identity it verified for this invocation, reports the original
+error, and reports a failed cleanup without hiding that error.
+
 `down` preserves databases, objects, mail and logs. It stops matching ForumKit
 sessions only, then recovers surviving owned process groups using Linux PID
 birth time, group ID and random per-start environment tokens. Recycled PIDs and
 unrelated processes are ignored. `status` reports a missing session after a crash
 as stale. Run `down`, then `dev`, to recover. Prex reclaims stale port records only
 when their owner has exited. The runner never uses `prex stop-all` and never
-kills the shared PostgreSQL server. The host registry records only this runner's
-canonical worktree roots. `down-all` takes each worktree's own mutation lock.
+kills the shared PostgreSQL server.
+
+`list` and `down-all` operate on every registered worktree with the code of the
+worktree you invoked, never with the target's checked-out code. A registry file is
+untrusted: it must name a canonical, existing directory whose derived key matches,
+and the target's state path is recomputed rather than read. For a peer, `down-all`
+runs this same controller as a subprocess under the peer's own lock, selected by
+validated identifier, so switching a peer to a different branch or revision cannot
+make `list` or `down-all` run that revision's scripts. Prex `list` and `stop` run
+with a neutral working directory. A busy lock, a session without a matching
+ownership record, or a failure in one worktree never stops the others from being
+attempted, and no lock is removed or taken over. `down-all` prints a JSON summary
+(`stopped`, `busy`, `conflict` or `failed` per worktree) and exits 0 when every
+worktree is stopped, 73 when some were busy and none failed, and 1 when any
+failed or conflicted. Run it again after the busy operation finishes.
 
 `clean` requires the exact printed `delete-<id>` argument. It stops this worktree,
 drops only its hash-derived databases and roles, and removes its local state and
@@ -137,8 +235,17 @@ its own state directory and are not deleted by the runner.
 The email profile runs a per-worktree native Mailpit and database-free Mailer.
 Mailpit has no relay/forward configuration, no inherited `MP_*` settings, reverse
 DNS and version checks are disabled, and only `@forumkit.invalid` recipients are
-accepted. Mailer accepts either the existing Compose `mailpit:1025` sink or the
-explicit native Mailpit adapter at loopback. Nothing enables SES or public SMTP.
+accepted by Mailpit. Mailer itself also accepts only a bare `local@forumkit.invalid`
+recipient (a restricted local-part character set, no display name, comment, quoting,
+list or control characters, and no CR/LF in the subject) and checks this before it
+opens any SMTP connection. So a different local listener on the sink port never
+receives a nonsynthetic recipient, whatever the sink itself would accept. Mailer
+accepts either the existing Compose `mailpit:1025` sink or the explicit native
+Mailpit adapter at loopback. Nothing enables SES or public SMTP.
+Loopback ports are leased per worktree by Prex; Mailer does not authenticate that
+the listener on its configured port is Mailpit, so another local process that
+holds the leased port could capture the synthetic message and recipient. This is
+accepted for synthetic development data only.
 No mailbox is shared between worktrees. Treat loopback as private to the host,
 not as authorization against other local Unix users.
 
@@ -146,7 +253,10 @@ The Solver profile still returns UNIMPLEMENTED for allocation. The bounded,
 volatile queue and filesystem object helpers in `scripts/local-dev/adapters.ts`
 are standalone local adapters with no AWS SDK or credentials. They are not wired
 to production services, do not implement SQS durability, and do not implement an
-allocation algorithm. Core and Solver object directories are separate. Optional
+allocation algorithm. An object is created exclusively: bytes go to a private
+temporary file and are published under the final key with a hard link, so an
+existing key is never overwritten, a final key is never visible half-written, and a
+failed write removes only its own temporary file. Core and Solver object directories are separate. Optional
 observability is off; no LGTM processes or collector access are required. A
 future C collector interface must be integrated explicitly rather than inheriting
 arbitrary cloud OTel settings.
@@ -159,7 +269,7 @@ the root. This task intentionally leaves the root recipes and Compose unchanged.
 ## Native verification
 
 Run `bun test tests/local-dev`, `just check`, and the explicit two-worktree
-acceptance procedure described in the evidence section below. Never run public
+acceptance procedure described in "FK-003B verification" at the end of this page. Never run public
 load tests. Existing Compose instructions follow and remain usable.
 
 ## Start the stack
@@ -224,93 +334,69 @@ The development status route is only served with `APP_ENV=development`; it inten
 
 Buf compatibility checks use the fetched base branch. When that baseline contains no `.proto` files, the initial contract introduction has no previous API to compare; the check reports that case and automatically runs normally once the base branch contains contracts.
 
-## FK-003B acceptance evidence, 2026-12-10
+## FK-003B verification
 
-All native acceptance items below were executed on Fedora 44 with 15.6 GiB RAM.
-The two Git worktrees were the implementation worktree and a disposable detached
-worktree at `/home/jack/.cache/forumkit-validation`, both based on merged PR #2
-at `7b9a05c`. No commit, push, deployment, merge or cloud change was performed.
-A previous temporary validation worktree disappeared during the host restart;
-the registry now skips missing/moved roots without stopping unrelated sessions.
+Executed on Fedora 44 (15.6 GiB RAM) with Bun 1.4.4, Cargo 1.100.0, Prex 0.1.0,
+PostgreSQL 17.7 (user-owned source build), cargo-watch 8.5.3, Mailpit 1.27.10 and
+protoc 3.19.6. Two worktrees took part: the implementation checkout and a
+disposable second checkout at `~/.cache/forumkit-validation` with a synthetic
+database set. Only synthetic data, loopback listeners and the local PostgreSQL
+server were used. Nothing was pushed, merged or deployed.
 
-- [x] Prerequisites and container-free setup. Bun 1.4.4, Cargo 1.100.0, Prex
-  0.1.0, PostgreSQL 17.7, cargo-watch 8.5.3, Mailpit 1.27.10, protoc 3.19.6
-  and util-linux flock 2.41.6 were checked. PostgreSQL was built under a user
-  cache from the checksum-verified upstream source. Mailpit's Linux amd64 archive
-  matched SHA-256 `5686314f7010da85f7f7266a3987399c19b64ccbb394f0bdfca5ee3228ea6837`.
-  No sudo or system-package installation was used. Nix on this host could not
-  create `/nix/store/.links`; the user-owned source installation was used instead.
-- [x] Two concurrent stacks. Instance keys were `01fadeda88ef499d143f927c` and
-  `823e7a328387761e091ce69e`; initial successful session IDs were
-  `59f2d0987ee14873` and `1d3569a1f2894af7`. The executable acceptance check
-  found eight distinct ports, two successful Web SSR-to-native-Core gRPC paths,
-  separate database names/passwords and state paths, and mode-0600 credentials.
-- [x] Negative checks. The two-worktree check tested all eight app/migration
-  roles against both services in both worktrees: 24 forbidden connections were
-  denied, eight intended connections succeeded, and runtime schema creation was
-  denied. Both duplicate starts failed while retaining their sessions. Socket
-  inspection confirmed every application port was loopback-only. Local tests
-  reject remote admin hosts and SQL injection, remove inherited AWS/remote DB/
-  SMTP settings, reject unrelated process ownership, bound the volatile queue,
-  and reject object traversal/overwrite. An actual occupied port remained usable
-  when Prex refused allocation; stopping a successful test session retained an
-  unrelated live lease file. No real accounts or production targets were used.
-- [x] Migrations and development reload. `lifecycle.ts` ran setup twice, received
-  a Vite WebSocket HMR update after loading and changing the route module,
-  observed a changed Rust binary after cargo-watch rebuilt it, and verified Core
-  readiness after restart. Probe source changes were restored. Stopping the
-  first worktree left the other worktree's Web and session ID unchanged.
-- [x] Crash recovery and ownership. The lifecycle test SIGKILLed the exact owned
-  Prex worker, observed stale status, ran `down`, and successfully restarted the
-  stack while the peer remained usable. Logs/status commands were executed.
-  `down-all` stopped registered ForumKit sessions while a separately started
-  synthetic unrelated Prex session still served its response; that test session
-  was then stopped by its exact ID. No global Prex stop command was used.
-- [x] Compose compatibility and quality gates. The unchanged Compose definition
-  rendered successfully through rootless Podman with the example local variables.
-  The existing Compose Mailpit transport is covered by the Mailer unit test.
-  `just check`, runner/test TypeScript checks, eight local Bun tests, the Mailer
-  Rust test and `git diff --check` passed. A full Compose image-build/integration
-  run was not performed; the compatibility evidence here is configuration
-  validation and the transport unit test, not container-runtime parity.
-- [x] Optional/missing tools. Missing `psql` produced the documented explicit
-  prerequisite error before setup could proceed. Explicit PATH-isolation checks confirmed missing Prex, watcher and Mailpit
-  fail before service startup; unverified Prex versions fail closed.
-  Two email profiles delivered synthetic `probe@forumkit.invalid` jobs through
-  Mailer gRPC into separate Mailpit databases; each peer inbox count stayed
-  unchanged. `probe@example.invalid` was rejected by the native sink.
-
-The second worktree was then cleaned using its exact `delete-<id>` confirmation.
-Its two databases, four roles and local state were removed. The first worktree's
-inbox remained reachable with HTTP 200, its databases remained, and the shared
-PostgreSQL process still served queries. The first worktree was stopped with
-`down-all`; its synthetic data and logs remain for inspection.
-
-The first cold Rust workspace build took 7m03s with one Cargo job. For the second
-worktree, build outputs were copied with independent copy-on-write files before
-recompiling path-dependent crates; no writable target directory was shared.
-A measured successful warm `dev` invocation took 7.88 seconds wall time and its
-command process tree reported maximum RSS 71,072 KiB. That RSS is for the startup
-command, not the detached running stack. The retained target directory after
-builds/checks/tests was about 1.5 GiB. These host measurements are observations,
-not performance guarantees or a benchmark of simultaneous cold builds.
-
-Reproduce against two explicitly prepared synthetic worktrees:
+Automated, from the repository root (PostgreSQL, Mailpit and cargo-watch on `PATH`):
 
 ```sh
-bun test tests/local-dev
-bun tests/local-dev/acceptance.ts <root-a> <root-b>
-# Run from root-a; stops/restarts root-a and temporarily edits/restores probe files:
-bun tests/local-dev/lifecycle.ts <root-b> --synthetic-local-only
-# Switch both worktrees to dev email first:
-bun tests/local-dev/mail.ts <root-a> <root-b>
+bun test tests/local-dev   # 41 tests, 9 files; live PostgreSQL tests skip without initdb/pg_ctl/psql
 just check
+just test
+cargo audit && bun audit --audit-level=high
 ```
 
-The tests require the explicit local prerequisite PATH in each shell. Local
-acceptance output, service logs and timings are ignored under `.local-dev/`.
-The queue/object helpers remain standalone adapters, Solver remains unimplemented,
-OIDC remains unconfigured, and observability remains optional. These are service
-foundation limits, not claims of production readiness. No files outside the
-FK-003B ownership list were changed, and the root Justfile integration remains a
-separate change as requested.
+| Area | What the tests prove |
+| --- | --- |
+| Credential exposure | A real Vite dev server returns a synthetic credential canary under the previous configuration (positive control, HTTP 200) and never under the current one, across 40+ `/@fs`, raw, encoded, traversal and symlink routes (`vite-access.test.ts`). |
+| Host validation | Comma lists, remote and ambiguous hosts, quotes, spaces, traversal and over-long socket paths are rejected; `127.0.0.1`, `::1` and one absolute socket path are accepted (`isolation.test.ts`). |
+| Password enforcement and logging | Against throwaway clusters: SCRAM provisioning authenticates, wrong and missing passwords are rejected, a `trust` cluster fails setup and leaves the roles `NOLOGIN`, IPv6 loopback works, a listener the server does not serve and a wildcard listener are rejected before DDL, and a server log taken with `log_statement = all` holds no password, verifier or auth secret (`postgres.test.ts`). |
+| Setup and state | XDG rules, symlink/permission rejection, atomic writes, setup marker separate from credentials, and legacy credential migration or rejection (`state.test.ts`). |
+| Process lifecycle | A SIGTERM-ignoring child and its group are killed and reaped before the timeout returns, timeout races and interruption leave nothing running, and a normal exit does not touch a worker it started (`runtime.test.ts`). |
+| Startup recovery | A metadata write failure stops exactly the verified session and keeps the original error, including when cleanup itself fails (`startup.test.ts`). |
+| Peers | `list` and `down-all` never execute a peer worktree's files (`peer.test.ts`), a busy lock is skipped and preserved while the others are stopped, an unowned look-alike session is a conflict and is never stopped, and invalid registry entries are skipped. |
+| Objects | Exclusive create, no overwrite, 24-way concurrent create has one winner, failed partial write removes only its own temporary file (`objects.test.ts`). |
+| Mailer | A permissive local SMTP listener receives zero connections for nonsynthetic recipients and header-injection subjects, and one connection for a synthetic recipient (`cargo test -p forumkit-mailer`). |
+
+Real two-stack runs against real Prex and PostgreSQL, from clean `setup`:
+
+```sh
+bun tests/local-dev/acceptance.ts <root-a> <root-b>
+bun tests/local-dev/lifecycle.ts <root-b> --synthetic-local-only   # run from root-a
+bun tests/local-dev/mail.ts <root-a> <root-b>                      # both on `dev email`
+bun tests/local-dev/startup-failure.ts                             # no running session in this worktree
+```
+
+- Acceptance: eight distinct loopback ports, real Web SSR to Core gRPC in both
+  worktrees, separate databases, roles and credentials, 24 forbidden
+  cross-database connections denied, 16 wrong or missing password connections
+  denied, runtime schema creation denied, credentials mode 0600 outside the
+  worktree, duplicate starts rejected.
+- Lifecycle: `setup` twice, a Vite HMR update, a cargo-watch rebuild with Core
+  restart, SIGKILL of the owned Prex worker, stale status, `down`, restart; the peer
+  stack stayed up throughout.
+- Startup failure: `instance.json` is replaced by a directory while `prex start`
+  runs, so the controller's own write fails after the session exists. The controller
+  reports the original error, stops that session, and no session or process remains.
+  The peer's session is untouched.
+- Setup: a failed setup leaves the marker incomplete and `dev` refuses; correcting
+  admin settings with `--reconfigure-admin` keeps the secret fingerprint, and
+  `--rotate-secrets` changes it.
+- `list` and `down-all` against a peer whose `cli.ts` and `run` were replaced with
+  canaries stopped its real session without running either; the canary was not
+  created.
+- Mail: two Mailpit inboxes, each message reached only its own inbox, and a
+  recipient outside `forumkit.invalid` was rejected.
+
+Not run: a full Compose image build and `just integration`. The Compose definition
+still renders (`compose config`) and is unchanged. The Mailer image and the
+dependency bump are covered by the Rust build and tests here, and by CI after a
+push. Playwright browser smoke and gitleaks were not run locally; CI runs them.
+The queue and object helpers remain standalone adapters, Solver remains
+unimplemented, OIDC remains unconfigured, and observability remains optional.

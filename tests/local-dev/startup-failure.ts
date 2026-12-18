@@ -1,0 +1,81 @@
+// Real-Prex failure injection for the startup metadata write. Run from a synthetic worktree
+// that has completed setup and has no running session. While `prex start` is working, this
+// replaces instance.json with a directory, so the controller's real atomic write after the
+// session exists fails. The controller must stop exactly its own session and leave nothing running.
+import assert from 'node:assert/strict';
+import { mkdir, readdir, readFile, rm } from 'node:fs/promises';
+import { join } from 'node:path';
+import { Effect } from 'effect';
+import { instanceId, metadataFile, stateDirectory, targetFor } from '../../scripts/local-dev/model';
+import { json } from '../../scripts/local-dev/runtime';
+
+const root = process.cwd();
+const target = targetFor(root);
+const id = instanceId(root);
+const run = (...args: string[]) =>
+  Bun.spawn(['scripts/local-dev/run', ...args], { cwd: root, stdout: 'pipe', stderr: 'pipe' });
+const prexSessions = async () => {
+  const process_ = Bun.spawn(['prex', 'list', '--json'], {
+    cwd: '/',
+    stdout: 'pipe',
+    stderr: 'ignore',
+  });
+  return JSON.parse(await new Response(process_.stdout).text()) as { id: string; name: string }[];
+};
+const livingFromState = async () => {
+  const binaries = join(stateDirectory(root), 'target/debug');
+  const found: number[] = [];
+  for (const entry of (await readdir('/proc')).filter((e) => /^\d+$/.test(e))) {
+    const cmd = await readFile(`/proc/${entry}/cmdline`, 'utf8').catch(() => '');
+    if (
+      cmd.includes(binaries) ||
+      (cmd.includes('scripts/local-dev/graph.ts') && cmd.includes('solver'))
+    )
+      found.push(Number(entry));
+  }
+  return found;
+};
+
+const before = await prexSessions();
+assert.ok(!before.some((s) => s.name.startsWith(`forumkit-${id}-`)), 'stop this worktree first');
+const peers = before.map((s) => s.id);
+const child = run('dev', 'solver');
+const metadata = metadataFile(target);
+let injected = false;
+// The window opens after the Rust build, so wait until the controller exits or the limit passes.
+const deadline = Date.now() + 30 * 60_000;
+while (!injected && child.exitCode === null && Date.now() < deadline) {
+  const meta = await Effect.runPromise(json<{ phase: string }>(metadata)).catch(() => undefined);
+  if (meta?.phase === 'starting') {
+    await rm(metadata, { force: true });
+    await mkdir(metadata);
+    injected = true;
+  } else await Bun.sleep(10);
+}
+assert.ok(injected, 'startup metadata window was not observed');
+const exitCode = await child.exited;
+const stderr = await new Response(child.stderr).text();
+await rm(metadata, { recursive: true, force: true });
+assert.notEqual(exitCode, 0, 'startup must fail');
+assert.ok(
+  /EISDIR|EEXIST|ENOTEMPTY|directory|rename/i.test(stderr),
+  'original write error is reported',
+);
+const after = await prexSessions();
+assert.deepEqual(
+  after.filter((s) => s.name.startsWith(`forumkit-${id}-`)),
+  [],
+  'the session created by the failed start must be stopped',
+);
+assert.deepEqual(after.map((s) => s.id).sort(), peers.sort(), 'no other Prex session was touched');
+await Bun.sleep(500);
+assert.deepEqual(await livingFromState(), [], 'no orphan process remains');
+console.info(
+  JSON.stringify({
+    result: 'passed',
+    startupFailedWith: 'metadata write',
+    orphanSessions: 0,
+    orphanProcesses: 0,
+    otherSessionsUntouched: peers.length,
+  }),
+);

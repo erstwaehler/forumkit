@@ -12,6 +12,7 @@ import {
   instanceId,
   roleName,
   type Session,
+  secret,
   stateDirectory,
 } from '../../scripts/local-dev/model';
 import { command, json, task } from '../../scripts/local-dev/runtime';
@@ -28,8 +29,16 @@ await Effect.runPromise(
       for (const root of roots) {
         const state = stateDirectory(root);
         const c = yield* json<Credentials>(join(state, 'credentials.json'));
+        assert.equal(c.version, 2);
         assert.equal(c.id, instanceId(root));
         assert.equal(c.root, root);
+        // Secrets and runtime state live in private XDG state, never inside the worktree.
+        assert.ok(!state.startsWith(`${root}/`), 'state must be outside the worktree');
+        assert.equal(
+          yield* task(() => Bun.file(join(root, '.local-dev', c.id, 'credentials.json')).exists()),
+          false,
+        );
+        assert.equal((yield* task(() => stat(state))).mode & 0o777, 0o700);
         assert.equal(
           (yield* task(() => stat(join(state, 'credentials.json')))).mode & 0o777,
           0o600,
@@ -79,12 +88,13 @@ await Effect.runPromise(
         );
       }
       let denials = 0;
+      let wrongPasswordDenials = 0;
       for (const owner of configurations) {
         for (const service of ['core', 'identity'] as const) {
           for (const kind of ['app', 'migrator'] as const) {
             const env = {
               ...baseEnvironment(),
-              PGHOST: '127.0.0.1',
+              PGHOST: owner.app.host,
               PGPORT: owner.admin.port,
               PGUSER: roleName(owner, service, kind),
               PGPASSWORD: owner.passwords[`${service}_${kind}`],
@@ -102,6 +112,24 @@ await Effect.runPromise(
                 assert.equal(result, allowed, 'database connection isolation');
                 if (!allowed) denials++;
               }
+            }
+            // Wrong and missing passwords must be rejected by the server for every role.
+            for (const password of [secret(), undefined]) {
+              const { PGPASSWORD: _ignored, ...withoutPassword } = env;
+              const accepted = yield* command(
+                ['psql', '-X', '-w', '-At', '-v', 'ON_ERROR_STOP=1', '-c', 'SELECT 1'],
+                {
+                  env: {
+                    ...withoutPassword,
+                    PGPASSFILE: '/nonexistent/forumkit-no-pgpass',
+                    ...(password === undefined ? {} : { PGPASSWORD: password }),
+                    PGDATABASE: databaseName(owner, service),
+                  },
+                  quiet: true,
+                },
+              ).pipe(Effect.match({ onSuccess: () => true, onFailure: () => false }));
+              assert.equal(accepted, false, 'wrong or missing password must be rejected');
+              wrongPasswordDenials++;
             }
             if (kind === 'app') {
               const ddl = yield* command(['psql', '-X', '-v', 'ON_ERROR_STOP=1'], {
@@ -121,6 +149,7 @@ await Effect.runPromise(
           sessions: sessions.map((s) => s.id),
           distinctPorts: ports.length,
           databaseConnectionDenials: denials,
+          wrongOrMissingPasswordDenials: wrongPasswordDenials,
           webToCoreGrpc: 2,
           loopbackOnly: true,
           credentialsMode: '0600',

@@ -5,12 +5,14 @@ import { Effect } from 'effect';
 import { LocalJobQueue, localObjects } from '../../scripts/local-dev/adapters';
 import { bootstrapSql } from '../../scripts/local-dev/database';
 import {
+  appHost,
   baseEnvironment,
   type Credentials,
   databaseName,
   identifier,
   instanceId,
   localHost,
+  localPort,
   ownedSession,
   secret,
 } from '../../scripts/local-dev/model';
@@ -32,9 +34,37 @@ test('reject remote admin hosts and SQL injection before any connection', () => 
     '127.0.0.1.evil',
     '0.0.0.0',
     'https://127.0.0.1',
+    // libpq host lists, remote fallbacks and ambiguous forms
+    '/tmp/a,db.example.com',
+    '/tmp/a,/tmp/b',
+    '127.0.0.1,db.example.com',
+    '::1,db.example.com',
+    '/tmp/a?host=db.example.com',
+    '/tmp/a#fragment',
+    '/tmp/a%2Fb',
+    "/tmp/it's",
+    '/tmp/with space',
+    '/tmp/../etc',
+    '/tmp//double',
+    '/tmp/trailing/',
+    '/',
+    '',
+    'relative/socket',
+    '@abstract',
+    '[::1]',
+    '127.0.0.2',
+    `/${'a'.repeat(100)}`,
   ])
-    expect(() => localHost(host)).toThrow();
+    expect(() => localHost(host), host).toThrow();
   expect(localHost('/tmp/owner-only/socket')).toBe('/tmp/owner-only/socket');
+  expect(localHost('127.0.0.1')).toBe('127.0.0.1');
+  expect(localHost('::1')).toBe('::1');
+  expect(appHost('::1')).toBe('::1');
+  expect(() => appHost('/tmp/socket')).toThrow();
+  expect(() => appHost('localhost')).toThrow();
+  for (const port of ['0', '65536', '01', '5432;', '', 'x'])
+    expect(() => localPort(port), port).toThrow();
+  expect(localPort('55432')).toBe('55432');
   for (const name of ['main', 'fk_x_core', 'fk_abc;DROP DATABASE postgres'])
     expect(() => identifier(name)).toThrow();
 });
@@ -63,10 +93,11 @@ test('child environment excludes inherited production, AWS, SMTP and telemetry s
 });
 test('database bootstrap grants only service-specific runtime rights', () => {
   const c: Credentials = {
-    version: 1,
+    version: 2,
     root: temporary,
     id: instanceId(temporary),
     admin: { host: '127.0.0.1', port: '55432', user: 'local', database: 'postgres' },
+    app: { host: '127.0.0.1' },
     authSecret: secret(),
     passwords: {
       core_app: secret(),
@@ -78,6 +109,10 @@ test('database bootstrap grants only service-specific runtime rights', () => {
   const sql = bootstrapSql(c, 'core');
   expect(sql).toContain(`REVOKE ALL ON DATABASE ${databaseName(c, 'core')} FROM PUBLIC`);
   expect(sql).not.toContain(c.passwords.identity_app);
+  // No role password is ever sent to PostgreSQL; only SCRAM verifiers are.
+  for (const password of Object.values(c.passwords)) expect(sql).not.toContain(password);
+  expect(sql).not.toMatch(/PASSWORD '(?!SCRAM-SHA-256\$4096:)/);
+  expect(sql).toContain("PASSWORD 'SCRAM-SHA-256$4096:");
   expect(sql).not.toContain('SUPERUSER CREATEDB');
   c.passwords.core_app = "'; SELECT pg_sleep(99);";
   expect(() => bootstrapSql(c, 'core')).toThrow();

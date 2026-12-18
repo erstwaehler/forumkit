@@ -27,7 +27,7 @@ await Effect.runPromise(
         return yield* Effect.fail(new Error('Service and Prex ports required'));
       const c = yield* json<Credentials>(join(state, 'credentials.json'));
       const token = Bun.env['FK_LOCAL_TOKEN'];
-      if (!token || Bun.env['FK_LOCAL_ROOT'] !== root || c.root !== root)
+      if (!token || Bun.env['FK_LOCAL_ROOT'] !== root || c.root !== root || c.version !== 2)
         return yield* Effect.fail(new Error('Use scripts/local-dev/run dev'));
       const env = {
         ...baseEnvironment(),
