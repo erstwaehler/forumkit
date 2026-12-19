@@ -3,6 +3,7 @@ import { join } from 'node:path';
 import { Effect } from 'effect';
 import { baseEnvironment, type Credentials, databaseUrl, stateDirectory } from './model';
 import { json, readBirth, save, task } from './runtime';
+import { telemetryEnvironment } from './telemetry';
 
 const root = process.cwd();
 const state = stateDirectory(root);
@@ -36,6 +37,9 @@ await Effect.runPromise(
         CARGO_TARGET_DIR: join(state, 'target'),
         CARGO_PROFILE_DEV_DEBUG: '0',
       };
+      // FK-003D: OTLP export only after the explicit per-worktree opt-in (`just dev-telemetry on`), Rust services only.
+      if (service === 'core' || service === 'solver' || service === 'mailer')
+        Object.assign(env, yield* telemetryEnvironment(state));
       let args: string[];
       switch (service) {
         case 'core':
