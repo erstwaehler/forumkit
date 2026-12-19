@@ -266,10 +266,7 @@
             "sha256": "4d31b5fc9768cf91c1ef108479acf8234d6842ce419cc3dca49debcc00f52040"
           }
         ],
-        "wal_files": [
-          "wal/00000000",
-          "wal/00000001"
-        ],
+        "wal_files": ["wal/00000000", "wal/00000001"],
         "health": {
           "stopped_cleanly": true,
           "detail": "stopped-service copy"
@@ -314,10 +311,7 @@
             "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
           }
         ],
-        "wal_files": [
-          "wal/00000003",
-          "wal/checkpoint.000002/00000000"
-        ],
+        "wal_files": ["wal/00000003", "wal/checkpoint.000002/00000000"],
         "health": {
           "stopped_cleanly": true,
           "detail": "stopped-service copy"
@@ -1977,34 +1971,19 @@
         "name": "prometheus-1",
         "kind": "prometheus",
         "query": "{\"expr\":\"count_over_time(forumkit_synthetic_load[26h])\",\"time\":1797604115}",
-        "expected": [
-          [
-            "{\"method\":\"Backfill\",\"service\":\"forumkit-synthetic\"}",
-            "264"
-          ]
-        ]
+        "expected": [["{\"method\":\"Backfill\",\"service\":\"forumkit-synthetic\"}", "264"]]
       },
       {
         "name": "prometheus-2",
         "kind": "prometheus",
         "query": "{\"expr\":\"max_over_time(forumkit_synthetic_load[26h])\",\"time\":1797604115}",
-        "expected": [
-          [
-            "{\"method\":\"Backfill\",\"service\":\"forumkit-synthetic\"}",
-            "96"
-          ]
-        ]
+        "expected": [["{\"method\":\"Backfill\",\"service\":\"forumkit-synthetic\"}", "96"]]
       },
       {
         "name": "prometheus-3",
         "kind": "prometheus",
         "query": "{\"expr\":\"count_over_time(up{job=\\\"prometheus\\\"}[10m])\",\"time\":1797604115}",
-        "expected": [
-          [
-            "{\"instance\":\"localhost:9090\",\"job\":\"prometheus\"}",
-            "7"
-          ]
-        ]
+        "expected": [["{\"instance\":\"localhost:9090\",\"job\":\"prometheus\"}", "7"]]
       },
       {
         "name": "prometheus-rules",
@@ -2299,9 +2278,7 @@
       "alertmanager": 217
     },
     "archive": "local-archive",
-    "continuing_costs": [
-      "local disk only"
-    ]
+    "continuing_costs": ["local disk only"]
   },
   "status_after_down": {
     "environment": "dev",
@@ -2350,9 +2327,7 @@
       "alertmanager": 217
     },
     "archive": "local-archive",
-    "continuing_costs": [
-      "local disk only"
-    ]
+    "continuing_costs": ["local disk only"]
   },
   "finished_at": "2026-12-18T14:36:07.796Z",
   "manifest_key": "forumkit-o11y/dev/manifests/bk-20261218T142930Z-a567faeb.json",

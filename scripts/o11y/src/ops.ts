@@ -26,7 +26,7 @@ import {
   sealManifest,
   WAL_PATHS,
 } from './manifest';
-import type { ObjectSource } from './objects';
+import type { ObjectSource, ObjectStage } from './objects';
 import { type Runtime, SERVICES, type ServiceName, waitReady } from './runtime';
 import {
   type EnvState,
@@ -70,12 +70,25 @@ export type Context = {
   readonly lock: OperationLock;
   /** Nested operations inherit this owner handle and never release it. */
   readonly inheritedLock?: LockHandle;
+  /**
+   * Host identity recorded in manifests so the cloud controller can check "same instance, same volumes".
+   * Supplied by the caller (EC2 instance and EBS volume IDs); the controller never discovers them itself.
+   */
+  readonly host?: {
+    readonly instanceId: string | null;
+    readonly volumes: readonly { readonly id: string; readonly role: string }[];
+  };
   readonly state: StateStore;
   readonly clock: Clock;
   readonly exec: Exec;
   readonly pins: Record<string, ImagePin>;
   readonly configRevision: string;
   readonly objects: { readonly loki: ObjectSource; readonly tempo: ObjectSource };
+  /**
+   * Restore destinations for object stores that are S3 versions rather than copied bytes. Created per restore so
+   * the staging prefix is unique to it. Absent in local dev, where objects are copied into the archive.
+   */
+  readonly objectStages?: Readonly<Record<'loki' | 'tempo', (restoreId: string) => ObjectStage>>;
   readonly hooks: Hooks;
   readonly executionId: string;
   readonly retentionDays: number;
@@ -206,6 +219,10 @@ export async function withOperation<T>(
   const operationId = options.operationId ?? newId(kind === 'restore' ? 'rs' : 'op', ctx.clock);
   const resuming = options.resume === true;
   const inherited = ctx.inheritedLock;
+  // A nested operation (inherited handle) verifies the parent's ownership and never acquires or releases it.
+  if (inherited !== undefined) {
+    await ctx.lock.assertOwned(inherited);
+  }
   const handle =
     inherited ??
     (resuming
@@ -223,19 +240,32 @@ export async function withOperation<T>(
       fencing_generation: handle.fencingGeneration,
     };
   } else {
-    record = ctx.state.newOperation(kind, operationId, handle);
+    record = ctx.state.newOperation(
+      kind,
+      operationId,
+      handle,
+      inherited === undefined
+        ? null
+        : { operation_id: inherited.operationId, fencing_generation: inherited.fencingGeneration },
+    );
   }
   await ctx.state.saveOperation(record);
+  ctx.state.guard = () => ctx.lock.assertOwned(handle);
   let settled = false;
   try {
     const result = await body(record, handle);
     settled = true;
     return result;
   } catch (error) {
-    // `recoveryRequired` keeps the lock held; any other settled failure releases it below.
-    settled = !(error instanceof O11yError && error.kind === 'recoveryRequired');
+    // `recoveryRequired` keeps the lock held. A fenced execution must not touch the lock at all: it no longer
+    // owns it. Any other settled failure releases it below.
+    settled = !(
+      error instanceof O11yError &&
+      (error.kind === 'recoveryRequired' || (error.kind === 'lock' && error.code === 'fenced'))
+    );
     throw error;
   } finally {
+    ctx.state.guard = undefined;
     if (settled && inherited === undefined) {
       await ctx.lock.release(handle).catch(() => undefined);
     }
@@ -273,6 +303,11 @@ async function settleFailure(
 ): Promise<never> {
   const original =
     error instanceof O11yError ? error : fail('unexpected', 'operation_failed', String(error));
+  if (original.kind === 'lock') {
+    // Fenced or lock lost: another controller owns the environment now. Perform no recovery, restart or journal
+    // write; the new owner resumes from the shared journal.
+    throw original;
+  }
   if (!stoppedAnything) {
     record.outcome = 'aborted';
     await ctx.state.saveOperation(record);
@@ -494,7 +529,16 @@ export async function capture(
     const initial = await ctx.runtime.status();
     const running = initial.filter((s) => s.state === 'running');
     const allStopped = running.length === 0;
-    if (allStopped && !(env.clean_stop && env.runtime !== 'running')) {
+    // A stopped stack is trusted when either a verified clean stop is on record, or this very operation is being
+    // resumed and its own journal proves every service was stopped cleanly (`services_stopped` done). A crash
+    // between that phase and the end leaves `clean_stop` unset, and resume exists for exactly that case. A writer
+    // that ran in between is still caught: the inventory phase re-runs on resume and fails closed with
+    // `source_changed` when any stopped-state file differs from the digest recorded right after the clean stop.
+    const journalProvesCleanStop =
+      options.resume === true &&
+      record.phases['services_stopped']?.state === 'done' &&
+      SERVICES.every((service) => record.services[service]?.state === 'stopped');
+    if (allStopped && !journalProvesCleanStop && !(env.clean_stop && env.runtime !== 'running')) {
       throw fail(
         'precondition',
         'stopped_state_untrusted',
@@ -673,7 +717,12 @@ async function buildAndPublish(
         }
       }
       const inventoryFile = join(work, `object-inventory-${store}.json`);
-      await Bun.write(inventoryFile, `${JSON.stringify({ store, entries }, null, 2)}\n`);
+      // Pinned (not copied) inventories carry their source so restore can refuse a foreign bucket or environment.
+      const sourceField = source.needsCopy ? {} : { source: source.description };
+      await Bun.write(
+        inventoryFile,
+        `${JSON.stringify({ store, ...sourceField, entries }, null, 2)}\n`,
+      );
       const asset = await putAsset(upload, `object-inventory-${store}.json`, inventoryFile);
       assets.push(asset);
       objectRecords.push({
@@ -719,7 +768,10 @@ async function buildAndPublish(
     created_at: record.created_at,
     completed_at: created,
     expires_at: iso(new Date(ctx.clock.now().getTime() + ctx.retentionDays * 86_400_000)),
-    host: { instance_id: null, volumes: [] },
+    host: {
+      instance_id: ctx.host?.instanceId ?? null,
+      volumes: ctx.host?.volumes ?? [],
+    },
     software: {
       schema_version: 1,
       images: Object.fromEntries(

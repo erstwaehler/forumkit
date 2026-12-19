@@ -20,6 +20,8 @@ export interface ObjectSource {
 /** Destination for restore: a new, empty staging prefix. Never the live object store. */
 export interface ObjectStage {
   readonly description: string;
+  /** For S3-resident stores: the provenance an inventory must carry to be staged here. */
+  readonly expectedSource?: string;
   materialize(
     entries: readonly ObjectEntry[],
     fetch: (entry: Extract<ObjectEntry, { kind: 'object' }>, destination: string) => Promise<void>,

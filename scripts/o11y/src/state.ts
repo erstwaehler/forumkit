@@ -148,76 +148,248 @@ export class LocalOperationLock implements OperationLock {
   }
 }
 
+/** The owner handle FK-003A's lock prints and expects back (`--owner-handle '<json>'`). */
+export type OwnerHandleJson = {
+  readonly operation_id: string;
+  readonly execution_id: string;
+  readonly fencing_generation: number;
+};
+
+export const toOwnerHandleJson = (handle: LockHandle): OwnerHandleJson => ({
+  operation_id: handle.operationId,
+  execution_id: handle.executionId,
+  fencing_generation: handle.fencingGeneration,
+});
+
+export const fromOwnerHandleJson = (value: unknown): LockHandle => {
+  const parsed = value as Partial<OwnerHandleJson> | null;
+  if (
+    parsed === null ||
+    typeof parsed !== 'object' ||
+    typeof parsed.operation_id !== 'string' ||
+    parsed.operation_id === '' ||
+    typeof parsed.execution_id !== 'string' ||
+    parsed.execution_id === '' ||
+    !Number.isInteger(parsed.fencing_generation) ||
+    (parsed.fencing_generation as number) < 1
+  ) {
+    throw fail('usage', 'bad_owner_handle', 'owner handle is not a valid lock handle');
+  }
+  return {
+    operationId: parsed.operation_id,
+    executionId: parsed.execution_id,
+    fencingGeneration: parsed.fencing_generation as number,
+  };
+};
+
+/** Operator-supplied proof for taking over a lock whose holder stopped without releasing it. */
+export type FenceRequest = {
+  readonly priorExecutionId: string;
+  readonly confirmPriorTerminated: boolean;
+  readonly reason: string;
+};
+
 /**
- * Adapter for the proposed cloud lock interface (`scripts/cloud/operation-lock acquire|assert|release`).
- * The command contract is a proposal to FK-003A and is not available yet, so every call fails closed.
+ * Adapter for FK-003A's single environment lock (`scripts/cloud/operation-lock`, `locks/<env>.json` in the
+ * bootstrap bucket, S3 conditional writes, monotonic fencing generation). FK-003C has no lock of its own in the
+ * cloud: it only calls this CLI. Contract: infrastructure/opentofu/docs/interfaces.md (FK-003A).
+ *
+ *   operation-lock status    <env>
+ *   operation-lock acquire   <env> --operation-id <id> --owner <name>        -> owner handle JSON
+ *   operation-lock assert    <env> --owner-handle '<json>'
+ *   operation-lock heartbeat <env> --owner-handle '<json>'
+ *   operation-lock release   <env> --owner-handle '<json>'
+ *   operation-lock fence     <env> --prior-execution <id> --owner <name> --confirm-prior-terminated --reason <text>
+ *
+ * Every failure is mapped to a lock error (exit 4) or fails closed as `cloud_lock_unavailable`. This adapter never
+ * attests that a prior writer terminated: takeover needs an operator-supplied FenceRequest, and FK-003A decides.
  */
 export class CloudOperationLock implements OperationLock {
   constructor(
     private readonly exec: Exec,
     private readonly environment: Environment,
     private readonly command: string,
+    private readonly fenceRequest?: FenceRequest,
   ) {}
 
   private async call(args: string[]): Promise<string> {
-    const result = await this.exec([
-      this.command,
-      ...args,
-      '--env',
-      this.environment,
-      '--json',
-    ]).catch(() => undefined);
-    if (result === undefined || result.code !== 0) {
+    let result: Awaited<ReturnType<Exec>>;
+    try {
+      result = await this.exec([
+        this.command,
+        args[0] as string,
+        this.environment,
+        ...args.slice(1),
+      ]);
+    } catch {
       throw fail(
         'lock',
         'cloud_lock_unavailable',
         'cloud operation lock is unavailable; failing closed',
       );
     }
-    return result.stdout;
+    if (result.code === 0) {
+      return result.stdout;
+    }
+    let code = '';
+    try {
+      code = String(
+        (JSON.parse(result.stderr.trim().split('\n').pop() ?? '') as { error?: string }).error,
+      );
+    } catch {
+      code = '';
+    }
+    if (code === 'fenced') {
+      throw fail('lock', 'fenced', 'this execution no longer owns the environment lock');
+    }
+    if (code === 'lock-held' || code === 'lock-held-by-prior-execution') {
+      throw fail('lock', 'lock_held', `environment lock is not available (${code})`);
+    }
+    if (code === 'stale-lock-unproven') {
+      throw fail(
+        'lock',
+        'writer_not_fenced',
+        'the prior controller cannot be proven terminated; refusing to take over the lock',
+      );
+    }
+    throw fail(
+      'lock',
+      'cloud_lock_unavailable',
+      'cloud operation lock is unavailable; failing closed',
+    );
+  }
+
+  private handleFrom(output: string, operationId: string): LockHandle {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(output);
+    } catch {
+      throw fail('lock', 'cloud_lock_unavailable', 'cloud lock returned an unreadable handle');
+    }
+    const handle = fromOwnerHandleJson(parsed);
+    if (handle.operationId !== operationId) {
+      throw fail(
+        'lock',
+        'lock_held',
+        'the environment lock belongs to a different operation; not adopting it',
+      );
+    }
+    return handle;
   }
 
   async read(): Promise<LockRecord | undefined> {
-    const out = await this.call(['read']);
-    return out.trim() === '' ? undefined : (JSON.parse(out) as LockRecord);
+    const out = (await this.call(['status'])).trim();
+    if (out === '' || out === 'null') {
+      return undefined;
+    }
+    const record = JSON.parse(out) as {
+      state: string;
+      operation_id: string | null;
+      execution_id: string | null;
+      owner: string | null;
+      fencing_generation: number;
+      acquired_at: string | null;
+      heartbeat_at: string | null;
+    };
+    if (record.state === 'released' || record.operation_id === null) {
+      return undefined;
+    }
+    return {
+      environment: this.environment,
+      operation_id: record.operation_id,
+      execution_id: record.execution_id ?? '',
+      fencing_generation: record.fencing_generation,
+      owner: { pid: 0, host: record.owner ?? '' },
+      acquired_at: record.acquired_at ?? '',
+      heartbeat_at: record.heartbeat_at ?? '',
+    };
   }
 
   async acquire(operationId: string, executionId: string): Promise<LockHandle> {
-    const out = JSON.parse(
-      await this.call(['acquire', '--operation-id', operationId, '--execution-id', executionId]),
-    ) as { fencing_generation: number };
-    return { operationId, executionId, fencingGeneration: out.fencing_generation };
+    const out = await this.call([
+      'acquire',
+      '--operation-id',
+      operationId,
+      '--owner',
+      `forumkit-o11y:${executionId}`,
+    ]);
+    return this.handleFrom(out, operationId);
   }
 
+  /**
+   * Resume a stopped operation. A `paused` or `released` lock re-acquires with a higher generation; a `held` lock
+   * is only taken over through FK-003A's audited `fence`, which needs the operator-supplied proof below.
+   */
   async takeover(operationId: string, executionId: string): Promise<LockHandle> {
-    const out = JSON.parse(
-      await this.call(['fence', '--operation-id', operationId, '--execution-id', executionId]),
-    ) as { fencing_generation: number };
-    return { operationId, executionId, fencingGeneration: out.fencing_generation };
+    try {
+      return await this.acquire(operationId, executionId);
+    } catch (error) {
+      const code = (error as { code?: string }).code;
+      if (code !== 'lock_held') {
+        throw error;
+      }
+    }
+    if (this.fenceRequest === undefined || !this.fenceRequest.confirmPriorTerminated) {
+      throw fail(
+        'lock',
+        'writer_not_fenced',
+        'the lock is held by a previous execution; resume needs --fence-prior-execution, --confirm-prior-terminated and --fence-reason',
+      );
+    }
+    const out = await this.call([
+      'fence',
+      '--prior-execution',
+      this.fenceRequest.priorExecutionId,
+      '--owner',
+      `forumkit-o11y:${executionId}`,
+      '--confirm-prior-terminated',
+      '--reason',
+      this.fenceRequest.reason,
+    ]);
+    return this.handleFrom(out, operationId);
   }
 
   async assertOwned(handle: LockHandle): Promise<void> {
-    await this.call([
-      'assert',
-      '--operation-id',
-      handle.operationId,
-      '--execution-id',
-      handle.executionId,
-      '--fencing-generation',
-      String(handle.fencingGeneration),
-    ]);
+    const json = JSON.stringify(toOwnerHandleJson(handle));
+    await this.call(['assert', '--owner-handle', json]);
+    await this.call(['heartbeat', '--owner-handle', json]);
   }
 
   async release(handle: LockHandle): Promise<void> {
-    await this.call([
-      'release',
-      '--operation-id',
-      handle.operationId,
-      '--execution-id',
-      handle.executionId,
-      '--fencing-generation',
-      String(handle.fencingGeneration),
-    ]);
+    await this.call(['release', '--owner-handle', JSON.stringify(toOwnerHandleJson(handle))]);
+  }
+}
+
+/**
+ * Lock for a nested operation (for example a freeze run for FK-003A's `dead` transition). The parent owns the
+ * environment lock: this child may only verify the parent's handle before each phase. It can never acquire,
+ * take over, or release it.
+ */
+export class NestedOwnerLock implements OperationLock {
+  constructor(private readonly verifier: OperationLock) {}
+
+  read(): Promise<LockRecord | undefined> {
+    return this.verifier.read();
+  }
+
+  acquire(): Promise<LockHandle> {
+    throw fail('lock', 'nested_lock_misuse', 'a nested operation must not acquire the parent lock');
+  }
+
+  takeover(): Promise<LockHandle> {
+    throw fail(
+      'lock',
+      'nested_lock_misuse',
+      'a nested operation must not take over the parent lock',
+    );
+  }
+
+  assertOwned(handle: LockHandle): Promise<void> {
+    return this.verifier.assertOwned(handle);
+  }
+
+  release(): Promise<void> {
+    throw fail('lock', 'nested_lock_misuse', 'a nested operation must not release the parent lock');
   }
 }
 
@@ -262,6 +434,12 @@ export type EnvState = {
 };
 
 export class StateStore {
+  /**
+   * Verifies, before every journaled phase, that this execution still owns the environment lock. A fenced
+   * execution therefore stops before its next side effect. Set by `withOperation` for the operation's duration.
+   */
+  guard: (() => Promise<void>) | undefined;
+
   constructor(
     readonly directory: string,
     private readonly environment: Environment,
@@ -363,6 +541,8 @@ export async function runPhase<T>(
   if (existing?.state === 'done' && options.always !== true) {
     return undefined;
   }
+  // Fencing check before any side effect of this phase (and before the journal records it as started).
+  await store.guard?.();
   record.phases[name] = { state: 'in_progress', at: store.now().toISOString() };
   await store.saveOperation(record);
   try {

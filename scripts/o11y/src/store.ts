@@ -246,6 +246,22 @@ export class S3ArchiveStore implements ArchiveStore {
     return this.run(args);
   }
 
+  /**
+   * Account-verified `aws` call for sibling adapters (S3 object source/stage) so every S3 request in one
+   * controller run passes the same account check and honours the same write switch.
+   */
+  async api(args: readonly string[]): Promise<string> {
+    return this.aws(args);
+  }
+
+  requireWritable(): void {
+    this.assertWritable();
+  }
+
+  get settings(): S3StoreConfig {
+    return this.config;
+  }
+
   private async run(args: readonly string[]): Promise<string> {
     const result = await this.exec([
       'aws',
@@ -376,6 +392,19 @@ export class S3ArchiveStore implements ArchiveStore {
   }
 
   async getToFile(key: string, versionId: string, destination: string): Promise<void> {
+    // The aws CLI creates the destination before the transfer finishes. Download to a sibling temporary path and
+    // rename, so an interrupted or failed download can never leave a plausible-looking partial file behind.
+    const partial = `${destination}.part-${crypto.randomUUID().slice(0, 8)}`;
+    try {
+      await this.getVersion(key, versionId, partial);
+      await rename(partial, destination);
+    } catch (error) {
+      await rm(partial, { force: true });
+      throw error;
+    }
+  }
+
+  private async getVersion(key: string, versionId: string, destination: string): Promise<void> {
     await this.aws([
       's3api',
       'get-object',

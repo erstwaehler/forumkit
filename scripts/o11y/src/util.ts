@@ -150,14 +150,20 @@ export type Exec = (
   options?: {
     readonly cwd?: string;
     readonly env?: Record<string, string>;
+    /** Variables removed from the inherited environment (applied before `env`). */
+    readonly unsetEnv?: readonly string[];
     readonly stdin?: string;
   },
 ) => Promise<CommandResult>;
 
 export const systemExec: Exec = async (command, options) => {
+  const inherited = { ...process.env };
+  for (const name of options?.unsetEnv ?? []) {
+    delete inherited[name];
+  }
   const child = Bun.spawn([...command], {
     ...(options?.cwd === undefined ? {} : { cwd: options.cwd }),
-    env: { ...process.env, ...(options?.env ?? {}) },
+    env: { ...inherited, ...(options?.env ?? {}) },
     stdin: options?.stdin === undefined ? 'ignore' : new Blob([options.stdin]),
     stdout: 'pipe',
     stderr: 'pipe',

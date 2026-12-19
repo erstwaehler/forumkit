@@ -2,7 +2,7 @@ import { rename } from 'node:fs/promises';
 import { join } from 'node:path';
 import { extractArchive } from './archive';
 import { type DataLayout, type Ports, toVersionPins } from './config';
-import { fail } from './errors';
+import { fail, O11yError } from './errors';
 import {
   ARCHIVE_ROLES,
   type ArchiveAsset,
@@ -86,12 +86,29 @@ export function restoreLayout(ctx: Context, restoreId: string): DataLayout {
   };
 }
 
+/** Any failure to read an archive object is an integrity failure: restore never proceeds on a guess. */
+async function fetchVersion(
+  ctx: Context,
+  key: string,
+  versionId: string,
+  destination: string,
+): Promise<void> {
+  try {
+    await ctx.archive.getToFile(key, versionId, destination);
+  } catch (error) {
+    if (error instanceof O11yError) {
+      throw error;
+    }
+    throw fail('integrity', 'asset_unavailable', `archive object could not be read: ${key}`);
+  }
+}
+
 async function downloadAndVerify(
   ctx: Context,
   asset: ArchiveAsset,
   destination: string,
 ): Promise<void> {
-  await ctx.archive.getToFile(asset.key, asset.version_id, destination);
+  await fetchVersion(ctx, asset.key, asset.version_id, destination);
   const actual = await sha256File(destination);
   if (actual !== asset.sha256) {
     throw fail(
@@ -188,13 +205,36 @@ export async function restore(
       for (const inventory of manifest.object_inventories) {
         const file = join(download, `object-inventory-${inventory.store}.json`);
         await downloadAndVerify(ctx, inventory.inventory, file);
-        const parsed = JSON.parse(await Bun.file(file).text()) as { entries: ObjectEntry[] };
+        const parsed = JSON.parse(await Bun.file(file).text()) as {
+          entries: ObjectEntry[];
+          source?: string;
+        };
         if (!inventory.copied_objects) {
-          throw fail(
-            'precondition',
-            'stage_unsupported',
-            'S3-version staging is not available in this milestone',
+          // The store is S3 versions, not copied bytes: stage exactly the recorded versions into a NEW prefix.
+          const makeStage = ctx.objectStages?.[inventory.store];
+          if (makeStage === undefined) {
+            throw fail(
+              'precondition',
+              'stage_unsupported',
+              'no S3 object stage is configured for this inventory; refusing to restore without it',
+            );
+          }
+          const stage = makeStage(restoreId);
+          if (parsed.source === undefined || parsed.source !== stage.expectedSource) {
+            throw fail(
+              'precondition',
+              'object_source_mismatch',
+              'the inventory was taken from a different object store than the one configured',
+            );
+          }
+          await stage.materialize(parsed.entries, async () => undefined);
+          await stage.verify(parsed.entries);
+          add(
+            `objects:${inventory.store}`,
+            true,
+            `${parsed.entries.length} pinned versions staged and verified at ${stage.description}`,
           );
+          continue;
         }
         const stage = new DirObjectStage(join(layout.objects, inventory.store));
         await stage.materialize(parsed.entries, async (entry, destination) => {
@@ -207,7 +247,7 @@ export async function restore(
               `referenced object copy is missing: ${entry.key}`,
             );
           }
-          await ctx.archive.getToFile(key, head.versionId, destination);
+          await fetchVersion(ctx, key, head.versionId, destination);
         });
         await stage.verify(parsed.entries);
         add(

@@ -1,84 +1,110 @@
 # FK-003C handover: self-hosted observability runtime and recovery
 
-Status: implemented and verified **locally** (rootless Podman, amd64, synthetic data only). Nothing was provisioned in or sent to AWS. **Not production-ready**:
-production needs approved real infrastructure, a real restore drill and data-controller approval of retention. Not merged, pushed or deployed.
+Status: implemented and verified **locally** (rootless Podman, amd64, a local S3-compatible service, synthetic data only). Nothing was provisioned in or sent to AWS.
+**Not production-ready**: production needs approved real infrastructure, a real restore drill and data-controller approval of retention.
+Draft PR only; not merged, not deployed. Production commands remain plan-only.
 
-## What was built
+This file has two parts: milestone 2 (the dev-cloud-integration blockers, newest) and milestone 1 (the original runtime, still accurate).
+
+## Milestone 2: blockers to a dev-only cloud integration
+
+| Blocker | Result | Evidence |
+| --- | --- | --- |
+| One agreed lock/fencing/manifest/exit contract with FK-003A | **Done on the FK-003C side**, against A's *published* contract. The FK-003C lock proposal is withdrawn. Tested through a stand-in for A's CLI, **not yet against A's real code**. | `CONTRACT.md` (single contract, where infrastructure invokes the controller), `scripts/o11y/test/contract.test.ts` |
+| Verified lock ownership before every side effect | **Fixed a real gap**: the journal previously asserted ownership only at start and end. Now before every phase; a fenced execution does nothing further (no stop, restart, manifest, release or journal write). | `contract.test.ts` "per-phase fencing" |
+| Staged restore through the S3 adapter | **Done and tested against a local S3-compatible service** (moto): backup, restore, version-pinned object staging into a new prefix, wrong environment, tamper, deletion, interruption. Not run against AWS. | `scripts/o11y/test/s3.integration.test.ts`, `just s3-test` |
+| Crash/resume on the real local runtime | **Done; found and fixed a real bug.** See below. | `evidence/crash-resume-evidence.json`, `just crash-drill` |
+| ARM64 availability | **Manifests verified for all six pinned digests; runtime not run** (no arm64 emulation on this host). | table below |
+| TLS/mTLS ingestion tests | **42/42 passed** on the pinned Collector. | `evidence/tls-ingestion-evidence.json`, `just tls-check` |
+| Private/authenticated Lambda telemetry | **Proposal written, nothing built.** Recommends no direct Lambda export for the canary. | `LAMBDA-TELEMETRY.md` |
+| Minimum service instrumentation, measured vs pending | **Written; Core still not run against the stack.** | `INSTRUMENTATION.md` |
+
+### Exact measured results (this milestone)
+
+| Command | Result |
+| --- | --- |
+| `bun test scripts/o11y/test` | **83 pass, 0 fail**, 523 assertions (55 original + 24 contract/fencing/controller + 4 crash-resume). The 11 S3 integration tests are skipped without a local endpoint. |
+| `just s3-test` (moto 5.2.7, loopback, real `aws` CLI) | **11 pass, 0 fail** (284 s wall, tests run concurrently). Covers backup through S3 with a write-once manifest and restore into a separate tree; wrong environment (precondition, exit 3); a newer attacker-written version of an asset key does not affect the pinned restore; tampered manifest refused, and a re-sealed forgery refused when the approved digest is pinned; deleted pinned asset version fails closed (exit 5) with live state untouched; restore interrupted by an S3 failure leaves live state untouched and is retryable; backup interrupted mid-upload publishes no manifest and a later backup succeeds; writes disabled and wrong-account refusal; S3-resident object stores: cutoff-current versions staged into a new prefix (a-v2, c-v1 present, deleted b absent, post-cutoff changes absent) with no write to the live buckets; foreign source, missing stage, overlapping/non-empty stage prefix and a vanished pinned version all refused. |
+| `just crash-drill` (real containers, real SIGKILL) | **21/21 checks passed.** Kill window hit `archive=in_progress`; lock left held; competing `backup` and `up` refused (exit 4); `--resume` exit 0 in 2 s; one manifest; the resumed manifest restored into an isolated stack (20 checks, 8 probes); 3 traces served after `up` from the frozen data. Second scenario: kill during `tempo_drain` with intake closed, `recover` exit 0 in 6.9 s, intake reopened (new trace accepted and queried), no manifest from the crashed backup, journal `aborted`, lock released, normal backup afterwards exit 0. |
+| `just tls-check` | **42/42 passed.** TLS 1.3 only; TLS 1.2 refused; token 200/401/401/400; gRPC status 0/16; mTLS: no cert or foreign-CA cert refused, valid cert + token 200, valid cert + no token 401; only 4317/4318/13133 published on loopback; six unsafe attributes did not leak. Startup to healthy about 1.1 s. |
+| ARM64 | `linux/arm64` is present in the OCI index of **all six** pinned digests (Collector 0.166.0, Prometheus v3.16.0, Loki 3.7.11, Tempo 3.1.1, Grafana 13.3.2, Alertmanager v0.35.0). `podman run --platform linux/arm64` fails with `Exec format error`: no qemu binfmt here, so **no arm64 container was run**. |
+| `bun run lint`, `bun run typecheck` (root) | clean (Biome: 74 files, no fixes; typecheck 5/5 tasks; `scripts/tsconfig.json` checked directly with `tsc --noEmit`) |
+
+S3 integration measurements: one backup is **55 `aws` CLI calls and 116 s** here (about 2 s per CLI invocation); one restore is **15 calls and 32 s**. The suite runs its tests concurrently (11 tests, 12 cores) because serially it took 35 minutes. This latency is inherent to shelling out to the CLI; it is acceptable for backups but is a reason to prefer an SDK client later.
+
+### Bug found by the real crash drill (not by any fake-based test)
+
+After a crash during archiving the stack is fully and cleanly stopped and the journal proves it, but `clean_stop` is only written at the end of an operation. `capture` therefore refused to resume with `stopped_state_untrusted`: **resume was unusable in the one case it exists for.** Fix: on `--resume`, the operation's own journal (`services_stopped` done and every service recorded stopped) counts as the clean-stop proof. It stays safe because resume re-runs the inventory phase and fails closed with `source_changed` if any stopped-state file differs from the digest recorded right after the clean stop (tested: a writer that touches the data between crash and resume is refused, no manifest, stack restored). Covered by `scripts/o11y/test/resume.test.ts`.
+
+### Other bugs found by running against real S3 semantics
+- `AWS_PROFILE=''` aborts the aws CLI. The local-S3 wiring now *unsets* profile/role/web-identity variables (`Exec.unsetEnv`) and sets only dummy static credentials, an empty config and a loopback endpoint. A non-loopback endpoint is refused (`s3_endpoint_not_loopback`).
+- A failed download could leave a plausible partial file: `S3ArchiveStore.getToFile` now writes to a sibling path and renames.
+- A missing or unreadable archive object during restore is now an integrity failure (`asset_unavailable`, exit 5), not "unexpected" (exit 1).
+
+### What FK-003A and the integration agent still must do (not done here)
+
+| Owner | Item |
+| --- | --- |
+| **A** | Run `contract.test.ts` "cloud lock adapter" and "per-phase fencing" cases against **`scripts/cloud/operation-lock`** (stand-in used so far). |
+| **A** | Treat controller exit 3 `prod_execution_pending` as "controller unavailable" and keep the read-only fallback; the file `scripts/o11y/controller` now exists, so A's adapter will call it. Adopt (or amend) the exit-code mapping in `CONTRACT.md`. |
+| **A** | Transport to the host: the controller runs on the host, A's adapter currently runs it locally. SSM Run Command is intended; nothing implements it. |
+| **A** | Pass `O11Y_INSTANCE_ID` / `O11Y_VOLUME_IDS` (from EC2) so manifests carry the identity A compares; keep cross-checking against EC2. |
+| **A** | Collector transport mismatch: ECS tasks get only `OTEL_EXPORTER_OTLP_ENDPOINT` (`http://…:4318`); the host profile needs TLS 1.3 plus a bearer token. |
+| **A / host** | `user-data.sh.tpl` does **not install Bun**; the release artifact must carry a pinned Bun (or a compiled executable). Image delivery without public egress is undecided. |
+| Integration | Root `Justfile`: `mod o11y 'justfiles/o11y.just'`. CI: `bun test scripts/o11y/test`; optionally `scripts/o11y/validate.sh`. Not added here. |
+| Integration | Run Core against `just o11y dev up`; confirm scraped metric names (`INSTRUMENTATION.md` section 6); add `forumkit_rpc_requests_total{service,method,grpc_code}` and span status; the BFF has no spans. |
+| Integration | Core's OTLP exporter is built without TLS support (`default-features = false`): an `https://` Collector is probably unreachable until a rustls feature is enabled. Unverified. |
+| Integration | Write the Core scrape target file on the host (`targets/core.yml`); nothing does. |
+| Integration | Adapters for Solver/Mailer results (Lambda proposal option D) after the SQS field privacy review. |
+| Maintainers | Approve retention (30/14/93 days; 7/4/3) and the SQS envelope field list. |
+
+### New gaps and limits found this milestone
+- **`put-object` limit.** The S3 adapter uploads with a single `put-object` (maximum 5 GiB). Multipart upload with a conditional complete is **not implemented**; an archive role above 5 GiB fails. The Prometheus cap is 8 GB, so this is reachable.
+- **S3 object-store backup cost.** For S3-resident Loki/Tempo the inventory downloads and hashes every current version. Fine for small stores, slow and costly for large ones; a checksum-based or S3 Inventory approach is needed before real data.
+- **Staged S3 objects are verified byte-for-byte, not by query.** The verification stack still reads local storage, so Loki/Tempo are not queried over the staged prefix.
+- `inspect` reports `verified` as "sealed, environment matches, completion marker"; the full re-download is `verify-manifest`. A should always call both before adopting.
+- Manifest-latest-version trust: a writer with `PutObject` on the archive could add a new version of a manifest key. The sealed digest detects accidental change and `--expect-sha256` (approved digest) detects a re-sealed forgery (both tested); the restore role should not be able to publish manifests.
+- Not tested: Docker, arm64 at runtime, certificate rotation, Core's exporter with client certificates, Tempo 3.1.2, EC2/EBS/KMS behaviour, SSM transport.
+
+---
+
+## Milestone 1 (unchanged): what was built
 
 | Area | Files |
 | --- | --- |
 | Pinned stack (Collector 0.166.0, Prometheus 3.16.0, Loki 3.7.11, Tempo 3.1.1, Grafana 13.3.2, Alertmanager 0.35.0, index digests) | `infrastructure/observability/versions.env`, `SOURCES.md` |
 | Local stack with per-component profiles, loopback ports, bounded memory | `infrastructure/observability/compose/compose.yml`, `compose.podman.yml` |
-| Production host assets (digest-pinned overlay, optional mTLS overlay, systemd unit with desired-mode start guard, user-data template, IAM template) | `compose/compose.host.yml`, `compose.host-mtls.yml`, `host/**` |
+| Production host assets (digest-pinned overlay, optional mTLS overlay, systemd unit with desired-mode start guard, user-data template, IAM template) | `compose/compose.host.yml`, `compose.host-mtls.yml`, `host/**` (now with `host/README.md`) |
 | Configuration (auth/TLS ingestion, allow-list redaction, persistent queues, S3-or-filesystem Loki/Tempo, limits, provisioning) | `infrastructure/observability/config/**` |
-| Alert rules (35: 27 stack health, 3 application alerts + 5 recording rules) with promtool tests; dormant templates for uninstrumented signals | `config/prometheus/rules/`, `tests/rules/*.test.yml`, `pending/` |
+| Alert rules (35) with promtool tests; dormant templates for uninstrumented signals | `config/prometheus/rules/`, `tests/rules/*.test.yml`, `pending/` |
 | Dashboards (app overview, observability health, coverage/gaps) | `config/grafana/dashboards/`, `tests/rules/check-dashboards.sh`, `METRICS.md` |
-| Lifecycle CLI (Bun + Effect): up, down, backup, freeze, restore, cutover, recover, status, retire; local lock/fencing, journal, versioned write-once archive adapter (local) and S3 adapter (aws CLI, writes disabled) | `scripts/o11y/src/**`, `justfiles/o11y.just` |
-| Tests and drill | `scripts/o11y/test/**` (55 tests), `scripts/o11y/validate.sh`, `scripts/o11y/src/drill.ts` |
-| Docs | `infrastructure/monitoring/{README,LOCAL,RUNBOOK,CONTRACT,COST-AND-RETENTION,ALERT-ROUTING,HANDOVER}.md` |
-| Evidence | `infrastructure/monitoring/evidence/backup-manifest.sample.json`, `drill-evidence.json` |
+| Lifecycle CLI (Bun + Effect): up, down, backup, freeze, restore, cutover, recover, status, retire; controller entry point | `scripts/o11y/src/**`, `scripts/o11y/controller`, `justfiles/o11y.just` |
+| Tests, drills | `scripts/o11y/test/**`, `scripts/o11y/{validate,tls-check,s3-local-test}.sh`, `src/{drill,crash-drill}.ts` |
+| Docs | `infrastructure/monitoring/{README,LOCAL,RUNBOOK,CONTRACT,COST-AND-RETENTION,ALERT-ROUTING,LAMBDA-TELEMETRY,INSTRUMENTATION,HANDOVER}.md` |
+| Evidence | `infrastructure/monitoring/evidence/{backup-manifest.sample,drill-evidence,crash-resume-evidence,tls-ingestion-evidence}.json` |
 
-Only `infrastructure/monitoring/**`, `infrastructure/observability/**`, `scripts/o11y/**` and `justfiles/o11y.just` were changed. No OpenTofu, root `Justfile`, service, `.gitignore` or `docs/` edit.
+Only `infrastructure/monitoring/**`, `infrastructure/observability/**`, `scripts/o11y/**` and `justfiles/o11y.just` were changed. No OpenTofu, `scripts/cloud`, root `Justfile`, service, `.gitignore` or `docs/` edit.
 
-## Commands run and actual results
+### Backup/restore drill, milestone 1 (local filesystem archive, real containers, ~13 min)
+- Ingestion boundary: no token → 401, wrong token → 401, malformed → 400; generated e-mail/participant/body/authorization attributes reached Tempo with zero leaked markers.
+- `backup` 121.6 s (35 s Tempo drain, flush, 7 asset archives, re-download/re-hash, manifest read-back, restart); telemetry gap upper bound 75 s.
+- `restore` into separate storage and an isolated stack: 78.3 s, 23 checks (asset SHA-256, WAL-aware inventories, object staging, `promtool tsdb list`, Grafana `integrity_check`, readiness, 11 baseline probes). A silently corrupted object was refused (`asset_checksum`).
+- `freeze` 76.5 s, `up` after freeze 43.4 s, `down` 76.3 s. Peak memory of both stacks about 2.2 GB.
+- These are local numbers on tiny data; they do not establish production RPO/RTO. Single host: recoverable, not highly available.
 
-| Command | Result |
-| --- | --- |
-| `bun test scripts/o11y/test` | 55 pass, 0 fail, 370 assertions |
-| `bun run lint` (root, includes `scripts/o11y`) | clean |
-| `bun run typecheck` (root, includes `scripts/tsconfig.json`) | clean |
-| `scripts/o11y/validate.sh` | 13/13 ok: Collector local/host-TLS/mTLS-overlay (`otelcol validate`), Loki fs + s3 (`-verify-config`), Tempo local + s3 (`-config.verify`), `promtool check config/rules`, `promtool test rules` (both suites), `amtool check-config`, Grafana provisioning + dashboard JSON, `compose config` |
-| `tests/rules/check-dashboards.sh` against the live stack | dashboard JSON ok, Grafana lists all 3, no provisioning errors, 34 dashboard queries accepted by Prometheus |
-| Live rules | 35/35 rules loaded `health=ok`, none firing |
-| `just --justfile justfiles/o11y.just dev status --dry-run`, `prod ... --dry-run` | plan JSON printed; prod mutations without `--dry-run` exit 3/6 and make no AWS call |
-| `just ... drill` (real containers, ~13 min) | passed end to end (below) |
+### Findings from milestone 1 that changed the design
+1. Collector `prometheusremotewrite` has no persistent queue → metrics use Prometheus' native OTLP receiver.
+2. Tempo logs `context canceled` for an in-flight block completion at SIGTERM (the block stays in the WAL): drain waits for the completion queue, counts deferrals in the manifest, still aborts on other errors.
+3. Loki loads only the first `-config.file`: one file with environment expansion.
+4. Redaction must not match `service.name`.
+5. Grafana 13 needs ~1.5 min on first start; `promtool tsdb list` needs a writable mount.
 
-The `just check` aggregate (`cargo` steps) was not rerun: no Rust/proto files changed.
-
-## Backup/restore drill (synthetic data, local filesystem archive standing in for versioned S3)
-
-Seeded: real historical TSDB blocks (26 h → 4 h ago, created with the pinned `promtool tsdb create-blocks-from openmetrics`), live scrapes (WAL/head resident), 3+1 traces and 40 log lines through the **authenticated Collector**, an Alertmanager silence, and a unique drill trace submitted after the operation held the lock and before intake closed.
-
-Results (`evidence/drill-evidence.json`):
-- Ingestion boundary: no token → **401**, wrong token → **401**, malformed body → **400**. A trace carrying generated e-mail/participant/body/authorization attributes reached Tempo with **zero** leaked markers (allow-list redaction).
-- `backup`: 121.6 s wall time (includes the mandated 35 s Tempo drain, flush, 7 asset archives, re-download/re-hash of every asset, manifest read-back, restart). Telemetry gap (Collector stop → completion) upper bound **75 s**; Loki flush ok; no deferred Tempo block completions in the evidenced run.
-- Manifest sample: `evidence/backup-manifest.sample.json` (sealed digest `8d7a8c29…6415f`; the sample was re-sealed after removing a local path from `storage.archive`). It records the environment, backup/operation IDs, timestamps, pinned image digests, config revision, per-component archive key/version/size/SHA-256, per-file inventories, WAL/queue file lists (Prometheus `wal` + `chunks_head`, Loki `wal`, Tempo live-store + WAL, Collector queue), object inventories, baseline probes and the completion marker. Not recorded in FK-003C: EC2 instance/volume IDs and snapshot IDs (no host).
-- `restore` into separate scratch storage and an **isolated** stack (own project, ports, scratch data, restored config revision, no Collector, Tempo object directory empty so traces can only come from the archived live-store WAL/local blocks): **78.3 s**, all 23 checks passed: every asset SHA-256, extracted file inventory vs manifest (WAL-aware), object staging, `promtool tsdb list`, Grafana `integrity_check`, readiness, and replay of 11 baseline probes (3 PromQL queries at a fixed historical instant incl. WAL-resident samples, rule set, Loki lines, 4 Tempo traces incl. the drill trace, 3 dashboards by uid/version/panel hash, Alertmanager silences).
-- Negative check on the real archive: a silently corrupted object was refused (`asset_checksum`); live data untouched.
-- `freeze` 76.5 s (verified manifest first, then runtime removed, data kept); `up` after freeze 43.4 s from retained state; `down` 76.3 s. Peak memory of both stacks together was about 2.2 GB.
-- Measured against goals: these are **local** numbers on tiny data; they do not establish the production RPO/RTO. Proposed goals (to confirm): RPO = last verified backup + telemetry gap (≈ minutes for the gap, bounded by backup cadence); RTO = host start + restore verification (minutes for small data; unmeasured at scale). Single host: recoverable, not HA.
-
-### Findings that changed the design (all recorded in code, tests and docs)
-1. The Collector's `prometheusremotewrite` exporter has **no persistent queue**; metrics now go to Prometheus' native OTLP receiver so the file-backed queue guarantee holds.
-2. Tempo 3.1.1 exits 0 on SIGTERM but logs `context canceled` if a block completion is in flight (the block stays in the WAL and replays). The drain now waits for `tempo_live_store_complete_queue_length == 0`, treats cancellations as *deferred* (counted in the manifest) and still aborts on other error-level lines. Backend-worker/scheduler idle noise (`no jobs found`, `nil job received`) is classified benign.
-3. Loki loads only the first `-config.file` (comma lists do not merge): single file with environment expansion.
-4. Redaction patterns must not match `service.name` (an over-broad `name` pattern masked it); fixed and covered.
-5. Grafana 13 takes ~1.5 min on first start; readiness waits and a bounded probe retry (300 s) absorb this. `promtool tsdb list` needs a writable mount (it creates a sandbox dir): it runs on the scratch copy only.
-6. Harness bug found by the drill (not a restore defect): the Grafana password was read before it existed; now read lazily.
-
-## What the tests prove (and do not)
-
-Covered with fakes (deterministic, no containers): partial upload, corrupt archive object, corrupt/truncated manifest, wrong environment, incompatible version/digest, pinned-digest mismatch, failed probe, unclean Tempo stop, failed recovery (`recovery_required`, lock kept, other mutations refused), stale/fenced execution, takeover refused while the writer may be alive, `recover`, resume with a restarted writer, `up` never overwriting state or secrets, `down` failure restoring the stack, cutover rollback preconditions, retention policy (7/4/3, last-known-good never retired, no race with an in-progress backup because it needs the lock), S3 adapter requests (write-once, SSE-KMS, SHA-256, account check, writes disabled by default), static exposure/auth/privacy/pinning checks. In every failure case **no manifest is published, the runtime is not removed and no cutover is allowed**.
-Not exercised against real containers: the resume path, takeover/`recover` after a crash, and retention deletion.
-
-## Gaps, limitations and risks
-
-- **No AWS**: S3 adapter, KMS, SSM, IAM, EBS, security groups, the cloud lock and `start-guard` are unexecuted designs. S3 object staging (server-side copy by version ID) and the S3 object source (`list-object-versions` + checksum) are only partially implemented (parser tested); restore of an S3-backed manifest returns `stage_unsupported`. Prod CLI execution is intentionally plan-only.
-- **Lock contract** with FK-003A is a proposal; nested-freeze lock inheritance exists in the library but has no CLI flag. Manifest host/volume/snapshot fields are empty until a host exists, so Cloud's "adopt a completed freeze" check cannot run yet.
-- **Lambda telemetry is unresolved**: Lambda runs outside the VPC. No private/authenticated bridge exists; nothing implies one works. Options to review: VPC-attached Lambda to the private Collector, or an authenticated export through an approved relay. No public unauthenticated OTLP endpoint was created.
-- **Instrumentation gaps** (see `METRICS.md`, coverage dashboard): only Core's `forumkit_rpc_request_duration_seconds{service,method}` exists; Core has not been run against this stack; the Bun BFF emits no spans; there is no gRPC status/error metric, DB pool, SQS/DLQ, solver duration, SES, check-in, ECS/ASG/Aurora metric. Those panels/alerts are explicit pending templates, not dashboards.
-- **Host-level visibility**: no node exporter; EBS/CPU/instance status need native AWS alarms. A stack cannot alert on its own host being down.
-- **Not tested**: Docker (only rootless Podman), arm64/Graviton (images are multi-arch but only amd64 ran), TLS/mTLS listeners at runtime (configs validated, not served), Core's OTLP exporter presenting client certs, Tempo 3.1.2.
-- **Security**: ingestion uses one shared bearer token (rotation owned by A/Secrets Manager); local tokens/passwords are generated, git-ignored and mode 0644 (needed for the container user; local only). The Collector scrape path to Core requires one SG rule; `/metrics` shares a listener with `/livez`/`/readyz`. Allow-list redaction depends on the allow-list staying minimal (a test pins it).
-- **Cost**: EBS, snapshots, S3 versions retained by live manifests, KMS and secrets keep billing while frozen; cross-AZ transfer is a deliberate trade-off. No dollar estimate (see `COST-AND-RETENTION.md`).
-- Retention (30 d / 14 d / 93 d, 7/4/3) needs data-controller approval.
-
-## Integration instructions
-
-1. Root `Justfile` (later integration): add `mod o11y 'justfiles/o11y.just'`; then `just o11y dev up|down|backup|freeze|restore|status` works unchanged. Optionally add `just o11y validate`/`test` to CI.
-2. FK-003A: consume `CONTRACT.md` (SG rules, SSM names, IAM/S3/KMS/EBS requirements, exit codes, lock contract); render `host/user-data.sh.tpl`; deliver the release tarball and compose digests; publish `collector_endpoint`.
-3. FK-003B/apps: use `OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:24318` plus `OTEL_EXPORTER_OTLP_HEADERS=authorization=Bearer <token>`; keep services starting when the endpoint is down. Not required by `just dev`.
-4. Docs outside this task's ownership that should link here at integration: `docs/architecture/fk-003.md` and ADR 0012 (mark the findings above), `docs/operations/local-development.md`.
+### Remaining gaps from milestone 1
+No node exporter (EBS/CPU need native AWS alarms); one shared ingestion token; instrumentation gaps (only Core's `forumkit_rpc_request_duration_seconds` exists); cost items keep billing while frozen (`COST-AND-RETENTION.md`); retention needs data-controller approval.
 
 ## Next milestones
-1. Decide the Lambda bridge. 2. Agree the lock/fence CLI with A and implement S3 object staging + inventory; add CLI flags for nested freeze. 3. Run Core against the stack, verify real metric names and add gRPC status/DB/queue instrumentation (service owners). 4. After A provisions a **development** account: one real backup + restore drill on EC2/EBS/S3 (measure RPO/RTO, TLS/mTLS, Graviton), then adopt-a-freeze testing with Cloud. 5. Controller approval of retention; alert routing review. 6. Quarterly and pre-event drills; only then consider production.
+1. A runs the contract tests against its real lock CLI; agree the exit-code mapping and the host transport.
+2. Implement multipart upload and a scalable S3 object inventory.
+3. Integration agent: run Core against the stack, add gRPC status/DB/queue instrumentation, fix the Collector transport wiring.
+4. After A provisions a **development** account: one real backup + restore drill on EC2/EBS/S3 (RPO/RTO, TLS/mTLS, Graviton), then adopt-a-freeze with Cloud.
+5. Retention approval and alert-routing review; quarterly and pre-event drills; only then consider production.

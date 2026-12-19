@@ -11,9 +11,11 @@ Where to look:
 | --- | --- |
 | [LOCAL.md](LOCAL.md) | prerequisites, memory/disk settings, commands for the optional local stack |
 | [RUNBOOK.md](RUNBOOK.md) | operator procedures and alert anchors |
-| [CONTRACT.md](CONTRACT.md) | interface to the OpenTofu/cloud lifecycle (FK-003A) and the local runner (FK-003B), exit codes |
+| [CONTRACT.md](CONTRACT.md) | the single agreed lock/fencing/controller contract with the OpenTofu/cloud lifecycle (FK-003A), the local runner (FK-003B), exit codes |
 | [COST-AND-RETENTION.md](COST-AND-RETENTION.md) | retention, limits, cost drivers, charges while frozen |
 | [ALERT-ROUTING.md](ALERT-ROUTING.md) | notification routing (nothing is sent by default) |
+| [LAMBDA-TELEMETRY.md](LAMBDA-TELEMETRY.md) | proposal: private, authenticated telemetry from Lambda workers (nothing built) |
+| [INSTRUMENTATION.md](INSTRUMENTATION.md) | minimum service instrumentation for a dev canary; measured vs pending signals |
 | [HANDOVER.md](HANDOVER.md) | results, measured evidence, gaps and risks |
 | [../observability/METRICS.md](../observability/METRICS.md) | verified metrics, instrumentation gaps |
 

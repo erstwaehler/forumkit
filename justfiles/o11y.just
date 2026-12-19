@@ -36,3 +36,16 @@ test:
 # Backup/restore drill against the real local stack with synthetic data (needs podman or docker).
 drill:
     bun {{root}}/scripts/o11y/src/drill.ts
+
+# TLS 1.3/mTLS/token ingestion test of the pinned Collector (needs podman, curl, openssl, jq; ports 34317/34318/34133).
+tls-check:
+    {{root}}/scripts/o11y/tls-check.sh
+
+# S3 adapter + staged-restore integration tests against a LOCAL S3-compatible service (moto, loopback only; no AWS).
+# First run installs the pinned moto into a cache venv (needs PyPI access once). Slow: every request spawns the aws CLI.
+s3-test *args:
+    {{root}}/scripts/o11y/s3-local-test.sh {{args}}
+
+# Kill a real lifecycle process mid-operation and prove resume/recover on the real local stack (needs podman or docker).
+crash-drill:
+    bun {{root}}/scripts/o11y/src/crash-drill.ts
