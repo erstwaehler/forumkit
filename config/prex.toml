@@ -1,0 +1,24 @@
+version = 1
+framework = "generic"
+
+# Use v1 command scripts: the installed 0.1.0 binary predates TOML service graphs.
+# Prex owns leases and the process group; graph.ts orders services and probes HTTP.
+[scripts.stack]
+ports = ["web", "identity", "health", "grpc"]
+command = ["bun", "--no-env-file", "scripts/local-dev/graph.ts", "stack", "{{port.web}}", "{{port.identity}}", "{{port.grpc}}", "{{port.health}}"]
+
+[scripts.core]
+ports = ["health", "grpc"]
+command = ["bun", "--no-env-file", "scripts/local-dev/graph.ts", "core", "{{port.grpc}}", "{{port.health}}"]
+
+[scripts.identity]
+ports = ["identity"]
+command = ["bun", "--no-env-file", "scripts/local-dev/graph.ts", "identity", "{{port.identity}}"]
+
+[scripts.email]
+ports = ["smtp", "inbox", "mailer"]
+command = ["bun", "--no-env-file", "scripts/local-dev/graph.ts", "email", "{{port.smtp}}", "{{port.inbox}}", "{{port.mailer}}"]
+
+[scripts.solver]
+ports = ["solver"]
+command = ["bun", "--no-env-file", "scripts/local-dev/graph.ts", "solver", "{{port.solver}}"]

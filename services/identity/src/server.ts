@@ -44,7 +44,7 @@ const service = Effect.scoped(
     const server = yield* Effect.acquireRelease(
       Effect.sync(() =>
         Bun.serve({
-          hostname: '0.0.0.0',
+          hostname: Bun.env['IDENTITY_HTTP_HOST'] ?? '0.0.0.0',
           port: Number(Bun.env['IDENTITY_HTTP_PORT'] ?? 3001),
           fetch(request) {
             const url = new URL(request.url);
