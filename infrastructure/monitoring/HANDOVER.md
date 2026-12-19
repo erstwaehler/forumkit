@@ -4,7 +4,50 @@ Status: implemented and verified **locally** (rootless Podman, amd64, a local S3
 **Not production-ready**: production needs approved real infrastructure, a real restore drill and data-controller approval of retention.
 Draft PR only; not merged, not deployed. Production commands remain plan-only.
 
-This file has two parts: milestone 2 (the dev-cloud-integration blockers, newest) and milestone 1 (the original runtime, still accurate).
+This file has three parts: milestone 3 (limits triage and fixes, newest), milestone 2 (dev-cloud-integration blockers) and milestone 1 (the original runtime, still accurate).
+
+## Milestone 3: multipart upload and the "limits" from milestone 2
+
+Each limit was classified before work started. High and medium items were fixed or measured; low items and items that cannot be tested on this host are listed with the reason.
+
+| Limit (milestone 2) | Importance | Outcome |
+| --- | --- | --- |
+| Single `put-object` caps at 5 GiB | **high** | **Multipart upload with a conditional complete** (`If-None-Match: *` on `CompleteMultipartUpload`). Threshold and parts 64 MiB, at most 10,000 parts, 4 in flight, each part SHA-256-verified by S3; failure aborts the upload. |
+| S3-resident object inventory downloads and hashes every version | medium | **Fixed**: S3 versions are immutable, so a hash verified for an exact (key, version) in the previous published backup is reused; only new versions are read. `inspect` no longer hashes anything to count objects. |
+| Manifest "latest version" trust | medium | **Fixed**: a manifest key with more than one version is refused (`manifest_versions`, exit 5) by restore and reported unverified by `inspect`. A forgery that also deletes the original is still caught only by `--expect-sha256`. |
+| Bun not installed on the host | medium | **Fixed**: `release.sh` builds a reproducible tarball with compiled `o11y` and `o11y-controller` (x64 and arm64) and a `SHA256SUMS`; the template installs them. Verified to run with no Bun on `PATH`. |
+| Secret rotation untested | medium | **Measured, found a defect, fixed**: a token replaced by rename under a single-file mount was never seen, and the certificate was never reloaded. Now directory mounts plus `reload_interval: 1m`; measured token 0 s, certificate 61 s, no restart. |
+| Core's exporter cannot do TLS (suspected) | medium | **Measured: confirmed** (no TLS backend in the resolved dependency graph). Not fixable in my paths: one `Cargo.toml` feature for the integration agent. |
+| Host identity empty in manifests | medium | **Fixed in the template** (instance ID from IMDS, volume ID from the NVMe serial). Untested on EC2. |
+| IAM template lacked version reads | medium | **Fixed** (`s3:GetObjectVersion`, `s3:ListBucketVersions` on the live buckets, no delete). |
+| Staged S3 objects verified by bytes, not by query | low | Not done. The manifest pins each object's SHA-256 and every staged object is re-hashed; querying Loki/Tempo over the staged prefix would add proof of usability but needs Loki/Tempo reading S3 inside the verification stack. |
+| `inspect.verified` is shallow | low | By design; `verify-manifest` is the full re-download and A calls both. Documented in `CONTRACT.md`. |
+| `copy-object` caps at 5 GiB per object when staging | low | Loki chunks and Tempo blocks are far smaller; a larger object fails closed (`object_version_unavailable`). |
+| Docker, arm64 runtime, Tempo 3.1.2, EC2/EBS/KMS, Core with client certs, A's real lock CLI | not testable here | Docker is not installed; no arm64 emulator (cannot be installed without root); Tempo 3.1.2 is an upgrade decision; the rest need AWS or code I do not own. |
+
+### Bugs found while implementing and measuring
+1. **`Bun.write(path, Bun.file(src).slice(a, b))` ignores the slice in Bun 1.4.4 and writes the whole file** (measured: three ranges all produced 12,583,035 bytes). Used for multipart parts it would have silently corrupted every large archive. Replaced by a streaming range copy (`copyByteRange`) with a content-level regression test.
+2. `S3ArchiveStore.putFile` read the entire archive into memory only to learn its size (and the local store did the same). Both now use the file size.
+3. Secrets layout: see the rotation row above. A single-file bind mount cannot see a rename.
+4. Drills shared fixed ports with a developer's dev stack: the crash drill failed to start while another dev stack was running. Added `O11Y_PORT_OFFSET` (validated, default 0); `just o11y drill` and `crash-drill` use 1000.
+
+### Measured results (this milestone)
+
+| Command | Result |
+| --- | --- |
+| `bun test scripts/o11y/test` | **98 pass, 0 fail**, 580 assertions (16 S3 integration tests skipped without a local endpoint) |
+| `just o11y s3-test` (moto, loopback, real `aws` CLI) | **16 pass, 0 fail**: everything from milestone 2 plus a real 3-part object (ETag `-3`), replace refused at completion (412) with one version kept and no incomplete upload, mid-upload failure aborts, backup and restore with every object multipart, hash reuse (second backup hashed 2, reused 1), manifest with a second version refused, re-sealed forgery refused only with the pinned digest |
+| `scripts/o11y/validate.sh` | **14/14** against the pinned images, including the new host-overlay check (directory mounts, no stale single-file mount, exactly two listeners on the private address) |
+| `just o11y rotation-check` | **all expectations held**: token in place 0 s; token by rename under a file mount **never**; under a directory mount 0 s; certificate without `reload_interval` **never**; with it 2 s; **production config as shipped: certificate 61 s, token 0 s** |
+| `just o11y tls-check` (production layout) | 42/42 |
+| `scripts/o11y/release.sh --arch both` | x64 and arm64 tarballs; `SHA256SUMS` verifies; x64 build is bit-for-bit reproducible (two builds, identical SHA-256); the arm64 executable is `ELF aarch64` and was **not run**; run with `PATH=/usr/bin:/bin` (no Bun) the compiled `o11y dev status` printed status JSON and the controller returned exit 3 for `prod` |
+| `just o11y crash-drill` (offset ports) | **21/21 again** after this milestone's changes (regression check on real containers, port offset 1000 so it ran beside another developer's dev stack): resume 2.7 s, resumed manifest restored (probes replayed), telemetry served after `up`, kill + `recover` 4.4 s with intake reopened, normal backup afterwards |
+| `bun run lint`, `tsc --noEmit` on `scripts/tsconfig.json` | clean |
+
+### Still open (unchanged owners)
+A: run the contract cases against the real `operation-lock`; map controller exit 3 `prod_execution_pending` to "unavailable"; SSM transport; secret distribution that rotates by rename; bucket lifecycle `AbortIncompleteMultipartUpload` (1 day, no version expiry). Integration: enable a rustls feature for Core's OTLP exporter; write the scrape target file; BFF spans; gRPC status metric.
+
+---
 
 ## Milestone 2: blockers to a dev-only cloud integration
 
@@ -50,20 +93,20 @@ After a crash during archiving the stack is fully and cleanly stopped and the jo
 | **A** | Transport to the host: the controller runs on the host, A's adapter currently runs it locally. SSM Run Command is intended; nothing implements it. |
 | **A** | Pass `O11Y_INSTANCE_ID` / `O11Y_VOLUME_IDS` (from EC2) so manifests carry the identity A compares; keep cross-checking against EC2. |
 | **A** | Collector transport mismatch: ECS tasks get only `OTEL_EXPORTER_OTLP_ENDPOINT` (`http://…:4318`); the host profile needs TLS 1.3 plus a bearer token. |
-| **A / host** | `user-data.sh.tpl` does **not install Bun**; the release artifact must carry a pinned Bun (or a compiled executable). Image delivery without public egress is undecided. |
+| **A / host** | ~~Bun not installed~~ resolved by the compiled release artifact (milestone 3). Image delivery without public egress is undecided. |
 | Integration | Root `Justfile`: `mod o11y 'justfiles/o11y.just'`. CI: `bun test scripts/o11y/test`; optionally `scripts/o11y/validate.sh`. Not added here. |
 | Integration | Run Core against `just o11y dev up`; confirm scraped metric names (`INSTRUMENTATION.md` section 6); add `forumkit_rpc_requests_total{service,method,grpc_code}` and span status; the BFF has no spans. |
-| Integration | Core's OTLP exporter is built without TLS support (`default-features = false`): an `https://` Collector is probably unreachable until a rustls feature is enabled. Unverified. |
+| Integration | Core's OTLP exporter has **no TLS backend** (measured with `cargo tree`): an `https://` Collector is unreachable until a rustls feature is enabled. |
 | Integration | Write the Core scrape target file on the host (`targets/core.yml`); nothing does. |
 | Integration | Adapters for Solver/Mailer results (Lambda proposal option D) after the SQS field privacy review. |
 | Maintainers | Approve retention (30/14/93 days; 7/4/3) and the SQS envelope field list. |
 
 ### New gaps and limits found this milestone
-- **`put-object` limit.** The S3 adapter uploads with a single `put-object` (maximum 5 GiB). Multipart upload with a conditional complete is **not implemented**; an archive role above 5 GiB fails. The Prometheus cap is 8 GB, so this is reachable.
-- **S3 object-store backup cost.** For S3-resident Loki/Tempo the inventory downloads and hashes every current version. Fine for small stores, slow and costly for large ones; a checksum-based or S3 Inventory approach is needed before real data.
+- ~~`put-object` limit~~ **Resolved in milestone 3** (multipart with a conditional complete).
+- ~~S3 object-store backup cost~~ **Resolved in milestone 3** for unchanged versions (hashes reused); a first backup of a large store still reads every version once.
 - **Staged S3 objects are verified byte-for-byte, not by query.** The verification stack still reads local storage, so Loki/Tempo are not queried over the staged prefix.
 - `inspect` reports `verified` as "sealed, environment matches, completion marker"; the full re-download is `verify-manifest`. A should always call both before adopting.
-- Manifest-latest-version trust: a writer with `PutObject` on the archive could add a new version of a manifest key. The sealed digest detects accidental change and `--expect-sha256` (approved digest) detects a re-sealed forgery (both tested); the restore role should not be able to publish manifests.
+- ~~Manifest-latest-version trust~~ **Resolved in milestone 3**: a second manifest version is refused; the approved digest pin still covers an attacker who deletes the original.
 - Not tested: Docker, arm64 at runtime, certificate rotation, Core's exporter with client certificates, Tempo 3.1.2, EC2/EBS/KMS behaviour, SSM transport.
 
 ---

@@ -1,41 +1,41 @@
 {
-  "started_at": "2026-12-19T15:57:24.069Z",
+  "started_at": "2026-12-19T19:43:32.582Z",
   "steps": [
     {
       "name": "up",
-      "seconds": 92.3
+      "seconds": 129.7
     },
     {
       "name": "seed",
-      "seconds": 50.1
+      "seconds": 49.2
     },
     {
       "name": "A:kill-freeze-during-archive",
-      "seconds": 77.8
+      "seconds": 89.4
     },
     {
       "name": "A:resume-freeze",
-      "seconds": 2
+      "seconds": 2.7
     },
     {
       "name": "A:restore-resumed-manifest",
-      "seconds": 84.7
+      "seconds": 105.7
     },
     {
       "name": "A:up-from-frozen-data",
-      "seconds": 64.4
+      "seconds": 65.9
     },
     {
       "name": "B:kill-backup-while-quiesced",
-      "seconds": 6
+      "seconds": 5.7
     },
     {
       "name": "B:recover",
-      "seconds": 6.9
+      "seconds": 4.4
     },
     {
       "name": "B:backup-after-recovery",
-      "seconds": 132.4
+      "seconds": 149.3
     }
   ],
   "checks": [
@@ -145,6 +145,6 @@
       "detail": "exit 0"
     }
   ],
-  "finished_at": "2026-12-19T16:06:40.664Z",
+  "finished_at": "2026-12-19T19:54:17.720Z",
   "passed": true
 }

@@ -35,7 +35,7 @@ test:
 
 # Backup/restore drill against the real local stack with synthetic data (needs podman or docker).
 drill:
-    bun {{root}}/scripts/o11y/src/drill.ts
+    O11Y_PORT_OFFSET=1000 bun {{root}}/scripts/o11y/src/drill.ts
 
 # TLS 1.3/mTLS/token ingestion test of the pinned Collector (needs podman, curl, openssl, jq; ports 34317/34318/34133).
 tls-check:
@@ -48,4 +48,12 @@ s3-test *args:
 
 # Kill a real lifecycle process mid-operation and prove resume/recover on the real local stack (needs podman or docker).
 crash-drill:
-    bun {{root}}/scripts/o11y/src/crash-drill.ts
+    O11Y_PORT_OFFSET=1000 bun {{root}}/scripts/o11y/src/crash-drill.ts
+
+# Measures token and server-certificate rotation without a restart on the pinned Collector (ports 34417/34418/34433).
+rotation-check:
+    {{root}}/scripts/o11y/rotation-check.sh
+
+# Builds the host release artifact: compiled lifecycle executables (no Bun on the host) + the runtime config tree.
+release *args:
+    {{root}}/scripts/o11y/release.sh {{args}}

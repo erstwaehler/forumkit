@@ -100,6 +100,18 @@ Secrets are never archived. Recovery sources: ingest token, Grafana admin passwo
 `.data/<env>/secrets` (dev, generated locally, git-ignored). Grafana and the data stores have no public listener: operate through SSM
 port forwarding to the host's loopback.
 
+### Rotating the ingestion token or the TLS certificate (no restart)
+
+Measured on the pinned Collector (`evidence/rotation-evidence.json`): rotation is seen **without a restart only** when the secret is replaced by
+*atomic rename inside its mounted directory*. Overwriting a file in place also works for the token. Replacing a single bind-mounted file is never seen.
+1. Token: write the new value to `<secrets>/ingest/token.new` (mode 0640, owner of the container user), then `mv -f token.new token`. The Collector accepts
+   the new token immediately and refuses the old one; update every sender (Core, BFF, workers) first or the rotation drops telemetry.
+2. Certificate: write `server.key.new` and `server.crt.new` in `<secrets>/tls/`, then `mv -f` the key and the certificate. The Collector serves the new
+   certificate within `reload_interval` (`1m`; measured 61 s). With the mTLS overlay the client CA file is re-read on the same interval.
+3. Verify: `openssl s_client -connect <collector>:4318 </dev/null | openssl x509 -noout -fingerprint -sha256` matches the new certificate, and an
+   authenticated synthetic request returns 200.
+Nothing automates this yet; whoever distributes the secret from Secrets Manager must follow the same write-then-rename pattern.
+
 ## Not covered
 
 High availability (single host), cross-region recovery, Lambda telemetry, EBS/host metrics, real alert delivery. See the handover document.

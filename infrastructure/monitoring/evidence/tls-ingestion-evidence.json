@@ -2,7 +2,7 @@
   "schema": "forumkit-o11y-tls-ingestion-evidence/v1",
   "status": "passed",
   "note": "Local rootless-container test with synthetic payloads and a throwaway PKI. Not production evidence.",
-  "ran_at": "2026-12-19T14:41:14Z",
+  "ran_at": "2026-12-19T19:29:37Z",
   "platform": "x86_64",
   "tools": {
     "container_engine": "podman version 5.8.9",
@@ -25,8 +25,8 @@
     }
   },
   "startup_to_healthy_ms": {
-    "host_profile": 1120,
-    "mtls_profile": 1069
+    "host_profile": 1243,
+    "mtls_profile": 1109
   },
   "summary": {
     "total": 42,
@@ -78,7 +78,7 @@
       "actual": "000",
       "pass": true,
       "detail": "curl_exit=35",
-      "latency_ms": 3
+      "latency_ms": 2
     },
     {
       "profile": "host",
@@ -107,7 +107,7 @@
       "actual": "200",
       "pass": true,
       "detail": "curl_exit=0",
-      "latency_ms": 9
+      "latency_ms": 8
     },
     {
       "profile": "host",
@@ -117,7 +117,7 @@
       "actual": "200",
       "pass": true,
       "detail": "curl_exit=0",
-      "latency_ms": 8
+      "latency_ms": 7
     },
     {
       "profile": "host",
@@ -127,7 +127,7 @@
       "actual": "200",
       "pass": true,
       "detail": "curl_exit=0",
-      "latency_ms": 8
+      "latency_ms": 13
     },
     {
       "profile": "host",
@@ -177,7 +177,7 @@
       "actual": "0",
       "pass": true,
       "detail": "http=200 curl_exit=0",
-      "latency_ms": 7
+      "latency_ms": 6
     },
     {
       "profile": "host",
@@ -187,7 +187,7 @@
       "actual": "16",
       "pass": true,
       "detail": "http=200 curl_exit=0",
-      "latency_ms": 6
+      "latency_ms": 7
     },
     {
       "profile": "host",
@@ -197,7 +197,7 @@
       "actual": "16",
       "pass": true,
       "detail": "http=200 curl_exit=0",
-      "latency_ms": 5
+      "latency_ms": 6
     },
     {
       "profile": "host",
@@ -308,7 +308,7 @@
       "actual": "000",
       "pass": true,
       "detail": "curl_exit=55",
-      "latency_ms": 6
+      "latency_ms": 5
     },
     {
       "profile": "mtls",
@@ -318,7 +318,7 @@
       "actual": "000",
       "pass": true,
       "detail": "curl_exit=55",
-      "latency_ms": 7
+      "latency_ms": 6
     },
     {
       "profile": "mtls",
@@ -338,7 +338,7 @@
       "actual": "200",
       "pass": true,
       "detail": "curl_exit=0",
-      "latency_ms": 8
+      "latency_ms": 10
     },
     {
       "profile": "mtls",
@@ -348,7 +348,7 @@
       "actual": "200",
       "pass": true,
       "detail": "curl_exit=0",
-      "latency_ms": 8
+      "latency_ms": 9
     },
     {
       "profile": "mtls",
@@ -368,7 +368,7 @@
       "actual": "401",
       "pass": true,
       "detail": "curl_exit=0",
-      "latency_ms": 8
+      "latency_ms": 10
     },
     {
       "profile": "mtls",
@@ -397,8 +397,8 @@
       "expected": "fail",
       "actual": "fail",
       "pass": true,
-      "detail": "http=000 curl_exit=56",
-      "latency_ms": 7
+      "detail": "http=000 curl_exit=55",
+      "latency_ms": 6
     },
     {
       "profile": "mtls",
@@ -408,7 +408,7 @@
       "actual": "0",
       "pass": true,
       "detail": "http=200 curl_exit=0",
-      "latency_ms": 9
+      "latency_ms": 12
     },
     {
       "profile": "mtls",

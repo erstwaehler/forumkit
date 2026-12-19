@@ -28,30 +28,50 @@ install -d -o 10001 -g 10001 -m 0750 /var/lib/forumkit-o11y/{objects,targets,sta
 aws s3 cp --region "$REGION" "$RELEASE_URI" /tmp/release.tar.gz
 echo "$RELEASE_SHA256  /tmp/release.tar.gz" | sha256sum -c -
 mkdir -p /opt/forumkit-o11y && tar -xzf /tmp/release.tar.gz -C /opt/forumkit-o11y
+# Every file in the release is checked again against the manifest inside it, then the compiled lifecycle
+# executables are installed. They are self-contained (`bun build --compile`): no Bun or Node.js is installed here.
+( cd /opt/forumkit-o11y && sha256sum -c --quiet SHA256SUMS )
+install -m 0755 /opt/forumkit-o11y/bin/o11y /usr/local/bin/forumkit-o11y
+install -m 0755 /opt/forumkit-o11y/bin/o11y-controller /usr/local/bin/forumkit-o11y-controller
 
 # Non-secret settings come from the SSM interface contract; secrets only from Secrets Manager into tmpfs.
 param() { aws ssm get-parameter --region "$REGION" --name "$SSM_PREFIX/$1" --query Parameter.Value --output text; }
 install -d -m 0750 /etc/forumkit-o11y
+# Host identity recorded in every backup manifest so FK-003A can check "same instance, same volume". The volume ID is
+# read from the NVMe serial of the data device (EBS exposes `vol0123...` there), so no extra IAM permission is needed.
+imds() {
+  local token
+  token=$(curl -s -X PUT -H 'X-aws-ec2-metadata-token-ttl-seconds: 60' http://169.254.169.254/latest/api/token)
+  curl -s -H "X-aws-ec2-metadata-token: $token" "http://169.254.169.254/latest/meta-data/$1"
+}
+DATA_SERIAL=$(lsblk -ndo SERIAL "$DATA_DEVICE" | tr -d '[:space:]')
+case "$DATA_SERIAL" in vol*) VOLUME_ID="vol-${DATA_SERIAL#vol}" ;; *) echo "cannot derive the EBS volume id from '$DATA_DEVICE'" >&2; exit 1 ;; esac
 cat > /etc/forumkit-o11y/host.env <<ENV
 O11Y_ENV=$(param environment)
 O11Y_DATA_DIR=/var/lib/forumkit-o11y
 O11Y_SECRETS_DIR=/run/forumkit-o11y/secrets
 O11Y_UID=10001
 O11Y_GID=10001
-O11Y_COLLECTOR_BIND=$(imds_private_ip=$(curl -s -H "X-aws-ec2-metadata-token: $(curl -s -X PUT -H 'X-aws-ec2-metadata-token-ttl-seconds: 60' http://169.254.169.254/latest/api/token)" http://169.254.169.254/latest/meta-data/local-ipv4); echo "$imds_private_ip")
+O11Y_COLLECTOR_BIND=$(imds local-ipv4)
+O11Y_RELEASE_ROOT=/opt/forumkit-o11y
+O11Y_INSTANCE_ID=$(imds instance-id)
+O11Y_VOLUME_IDS=$VOLUME_ID
 LOKI_S3_BUCKET=$(param loki_bucket)
 LOKI_S3_KMS_KEY_ARN=$(param loki_kms_key_arn)
 TEMPO_S3_BUCKET=$(param tempo_bucket)
 TEMPO_S3_KMS_KEY_ARN=$(param tempo_kms_key_arn)
 O11Y_CONTROL_BUCKET=$(param control_bucket)
 ENV
-install -d -m 0700 /run/forumkit-o11y/secrets/tls
+install -d -m 0700 /run/forumkit-o11y/secrets/tls /run/forumkit-o11y/secrets/ingest
 secret() { aws secretsmanager get-secret-value --region "$REGION" --secret-id "$(param "$1")" --query SecretString --output text; }
+# Secrets are written to a temporary name and renamed into place: readers never see a partial file, and the
+# Collector (directory mount) picks the rename up without a restart. Rotation must use the same pattern.
+write_secret() { local target=$1; umask 077; cat > "${target}.new"; mv -f "${target}.new" "$target"; }
 umask 077
-secret ingest_token_secret_arn  > /run/forumkit-o11y/secrets/ingest-token
-secret grafana_admin_secret_arn > /run/forumkit-o11y/secrets/grafana-admin-password
-secret ingest_tls_cert_secret_arn > /run/forumkit-o11y/secrets/tls/server.crt
-secret ingest_tls_key_secret_arn  > /run/forumkit-o11y/secrets/tls/server.key
+secret ingest_token_secret_arn    | write_secret /run/forumkit-o11y/secrets/ingest/token
+secret grafana_admin_secret_arn   | write_secret /run/forumkit-o11y/secrets/grafana-admin-password
+secret ingest_tls_cert_secret_arn | write_secret /run/forumkit-o11y/secrets/tls/server.crt
+secret ingest_tls_key_secret_arn  | write_secret /run/forumkit-o11y/secrets/tls/server.key
 chown -R 10001:10001 /run/forumkit-o11y/secrets
 chmod -R go-rwx /run/forumkit-o11y/secrets
 

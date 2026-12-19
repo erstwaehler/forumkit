@@ -101,7 +101,7 @@ export async function inspect(ctx: Context): Promise<ControllerObservation> {
     }
   }
   const objects =
-    (await ctx.objects.loki.listCurrent()).length + (await ctx.objects.tempo.listCurrent()).length;
+    (await ctx.objects.loki.countCurrent()) + (await ctx.objects.tempo.countCurrent());
   const manifests = await listManifests(ctx);
 
   const operations = await ctx.state.listOperations();

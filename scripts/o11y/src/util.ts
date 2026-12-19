@@ -1,6 +1,7 @@
-import { createReadStream } from 'node:fs';
+import { createReadStream, createWriteStream } from 'node:fs';
 import { mkdir, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { dirname, join, relative, sep } from 'node:path';
+import { pipeline } from 'node:stream/promises';
 
 export type Clock = {
   now(): Date;
@@ -32,6 +33,27 @@ export function sha256Bytes(bytes: Uint8Array | string): string {
   const hasher = new Bun.CryptoHasher('sha256');
   hasher.update(bytes);
   return hasher.digest('hex');
+}
+
+/**
+ * Copy the byte range [start, end) of `source` into a new file at `destination`, streaming (constant memory).
+ * Do NOT use `Bun.write(path, Bun.file(source).slice(a, b))` for this: in Bun 1.4.4 it ignores the slice and
+ * writes the whole file, which would silently corrupt a multipart upload (measured; see multipart tests).
+ */
+export async function copyByteRange(
+  source: string,
+  start: number,
+  end: number,
+  destination: string,
+): Promise<void> {
+  if (end <= start) {
+    await writeFile(destination, new Uint8Array(0), { mode: 0o600 });
+    return;
+  }
+  await pipeline(
+    createReadStream(source, { start, end: end - 1 }),
+    createWriteStream(destination, { mode: 0o600 }),
+  );
 }
 
 export async function sha256File(path: string): Promise<string> {

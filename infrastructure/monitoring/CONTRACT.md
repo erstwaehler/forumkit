@@ -31,7 +31,7 @@ here exists yet. FK-003C does not edit `infrastructure/opentofu/**`, `scripts/cl
 | `infrastructure/observability/host/user-data.sh.tpl` | launch template (placeholders: `__SSM_PREFIX__`, `__DATA_DEVICE__`, `__RELEASE_ARTIFACT_URI__`, `__RELEASE_SHA256__`); contains no secrets |
 | `infrastructure/observability/host/forumkit-o11y.service`, `start-guard.sh` | systemd unit; start refused while desired mode is `dead` or unreadable |
 | `infrastructure/observability/host/iam/` | instance-role policy template + S3/KMS/secret requirements |
-| `scripts/o11y/**` | lifecycle CLI (Bun). Release artifact = a tarball of `infrastructure/observability` + `scripts/o11y`, addressed by SHA-256 |
+| Release artifact | built by `scripts/o11y/release.sh --arch x64|arm64|both`: `forumkit-o11y-<git-sha>-<arch>.tar.gz` + `.sha256` (the digest A passes as `__RELEASE_SHA256__`). Contains compiled `bin/o11y` and `bin/o11y-controller` (**no Bun or Node.js on the host**), the `infrastructure/observability` runtime tree (no tests, fixtures or local data) and a `SHA256SUMS` over every file. Reproducible: two builds of the same commit gave the identical SHA-256 (x64). The arm64 executables are cross-compiled and verified to be `ELF aarch64`; **not executed** (no arm64 emulation on the test host). |
 
 ### Non-secret SSM parameters the host reads (`/forumkit/<env>/interfaces/o11y/<name>`, Standard tier)
 `environment`, `loki_bucket`, `loki_kms_key_arn`, `tempo_bucket`, `tempo_kms_key_arn`, `control_bucket`, plus **secret ARNs only** (never values):
@@ -47,6 +47,23 @@ Archive settings used by the CLI come from explicit environment variables (`O11Y
 Loki and Tempo buckets (separate per environment/account): versioning on, SSE-KMS, public access blocked, TLS-only policy, **no lifecycle expiration**
 (compactors enforce 30 d / 14 d; only the locked retention controller deletes versions). The archive bucket is versioned, SSE-KMS, write-once from
 the host (no delete permission); only the retention controller role may delete versions under the shared lock. See `host/iam/README.md`.
+
+### Archive uploads, multipart and secrets rotation (FK-003C requirements on A's resources)
+- **Multipart upload.** Objects of 64 MiB or more upload as multipart (parts of at least 64 MiB, raised so a part count never exceeds 10,000, four
+  in flight, each part SHA-256-checked by S3). The write-once guarantee is the conditional `CompleteMultipartUpload` with `If-None-Match: *`: an
+  existing key is refused (HTTP 412) and the upload aborted. A failure aborts the upload; a crash leaves an incomplete upload that the next attempt
+  aborts before retrying (parts are not resumed). The host role needs `s3:PutObject`, `s3:AbortMultipartUpload`, `s3:ListBucketMultipartUploads`
+  on the archive prefix (already in `host/iam/instance-role-policy.json`), and the archive bucket needs a lifecycle rule
+  **`AbortIncompleteMultipartUpload` after 1 day only** (no version expiry; that rule is A's resource).
+- **Version reads.** Backup of S3-resident Loki/Tempo stores and staged restore need `s3:ListBucketVersions` and `s3:GetObjectVersion` on the live
+  buckets (added to the template; still no `DeleteObjectVersion`). An earlier template lacked them.
+- **Manifests are write-once and checked as such.** A manifest key with more than one version is refused (`manifest_versions`, exit 5), so a stray
+  `PutObject` on the archive bucket can never replace a published manifest by becoming "latest". The restore role must not be able to write manifests.
+- **Secrets rotate without a restart if and only if** they are mounted as directories and replaced by atomic rename. Measured on the pinned Collector
+  (`evidence/rotation-evidence.json`): a token replaced by rename under a single-file bind mount is **never** seen; under a directory mount it is seen
+  in under a second; a server certificate is never reloaded unless `reload_interval` is set (now `1m` in `host.yaml`, measured 61 s with the production
+  config). The host overlay therefore mounts `ingest/` and `tls/` as directories, and `user-data.sh.tpl` writes secrets by temporary name + rename.
+  Whatever rotates the secrets (Secrets Manager agent, A's tooling) must do the same: write `token.new`, then `mv -f token.new token`.
 
 ### The single agreed contract: one lock, one controller entry point
 
@@ -66,7 +83,7 @@ test must run the same cases against A's real CLI. Cases to run: `contract.test.
 | A, `dead` transition preflight | `scripts/o11y/controller inspect --env <env> --json` | on the observability host (via SSM Run Command; **transport not implemented**) | none (read-only) |
 | A, `dead` transition, host running | `scripts/o11y/controller freeze --env <env> --operation-id <cloud-op> --execution-id <exec> --fencing-generation <n> --json` | on the host | **nested**: verifies A's handle before every phase; never acquires, takes over or releases it |
 | A, after freeze or before adopting | `scripts/o11y/controller verify-manifest --env <env> --manifest-id <id> --json` | on the host or anywhere with archive read access | none (read-only) |
-| A or a scheduler, standalone backup | `bun scripts/o11y/src/cli.ts <env> backup --operation-id <id>` | on the host | acquires through `operation-lock acquire` (A's CLI), releases at the end |
+| A or a scheduler, standalone backup | `forumkit-o11y <env> backup --operation-id <id>` (compiled; from source: `bun scripts/o11y/src/cli.ts`) | on the host | acquires through `operation-lock acquire` (A's CLI), releases at the end |
 | Host `start-guard.sh` | `environment-control get <env>` | on the host | none; FK-003C never writes the mode |
 
 `scripts/o11y/controller` prints exactly one JSON document on stdout (A parses it directly) and one JSON error line on stderr. Output
@@ -131,7 +148,7 @@ known-good backup.
 `prod`. A must treat that code as "controller unavailable" (use `unavailableO11y(fallbackInspect)`), otherwise `dead` transitions would fail
 differently than today. Both are fail-closed.
 
-`bun scripts/o11y/src/cli.ts <dev|prod> <up|down|backup|freeze|restore|recover|status|cutover|retire> [flags]` is the operator CLI. Prod
+`forumkit-o11y <dev|prod> <up|down|backup|freeze|restore|recover|status|cutover|retire> [flags]` (the compiled host executable; `bun scripts/o11y/src/cli.ts` from source) is the operator CLI. Prod
 requires explicit env + account + region + `--operation-id`; mutations require `--approval-ref`; **every prod command is plan-only**
 (`--dry-run`), otherwise exit `3 prod_execution_pending` (or `6` without an approval reference) and no AWS call. Its final stdout line is JSON
 `{ "ok": bool, "result" | "error": {kind, code, message} }`; logs go to stderr.
@@ -168,5 +185,5 @@ free-form values in span/metric attributes: the Collector strips them, but the c
 certificates (needed only for the optional mTLS overlay) is **unverified**.
 
 ## Open items needing a decision
-1. A confirms the controller error mapping, the `prod_execution_pending` fallback and the SSM transport to the host (the lock CLI contract itself is A's and is adopted unchanged). 2. Image delivery to the host without public egress (A). 3. Lambda telemetry bridge (see handover). 4. Data-controller
+1. A confirms the controller error mapping, the `prod_execution_pending` fallback and the SSM transport to the host (the lock CLI contract itself is A's and is adopted unchanged). 2. Image delivery to the host without public egress (A). 2b. Core's OTLP exporter has no TLS backend as built (measured, see `INSTRUMENTATION.md`), so it cannot reach the `https://` Collector until the integration agent enables a rustls feature. 3. Lambda telemetry bridge (see handover). 4. Data-controller
 approval of retention (30/14/93 days). 5. Whether production uses mTLS in addition to the bearer token.

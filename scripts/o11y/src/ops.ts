@@ -8,6 +8,7 @@ import {
   TEMPO_MAX_TRACE_LIVE_SECONDS,
 } from './config';
 import { fail, O11yError } from './errors';
+import { knownObjectHashes } from './known-hashes';
 import {
   ARCHIVE_ROLES,
   type ArchiveAsset,
@@ -700,7 +701,9 @@ async function buildAndPublish(
   await runPhase(ctx.state, record, 'object_inventory', async () => {
     for (const store of ['loki', 'tempo'] as const) {
       const source = ctx.objects[store];
-      const entries: ObjectEntry[] = await source.listCurrent();
+      const entries: ObjectEntry[] = await source.listCurrent(
+        source.needsCopy ? undefined : await knownObjectHashes(ctx, store),
+      );
       if (source.needsCopy) {
         for (const entry of entries) {
           if (entry.kind !== 'object') {

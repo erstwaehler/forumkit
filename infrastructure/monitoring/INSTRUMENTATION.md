@@ -55,8 +55,12 @@ These block a canary independently of what each service measures. All are **need
 1. **Transport mismatch.** The host Collector requires TLS 1.3 plus a bearer token (`config/collector/host.yaml`). A's branch wires ECS tasks with only
    `OTEL_EXPORTER_OTLP_ENDPOINT` (`modules/application/main.tf:42`), and its interface-value validator admits only
    `http://collector.<zone>:4318` (`modules/interface-parameters/variables.tf`). No `OTEL_EXPORTER_OTLP_HEADERS` or token secret is injected. As written, traces would be refused or fail TLS. The local profile (`local.yaml`) needs only the token header.
-2. **Core's exporter has no TLS support as built.** `Cargo.toml:25` sets `default-features = false` with `http-proto` + `reqwest-blocking-client`; `Cargo.lock`'s
-   `reqwest 0.13.5` entry lists no `rustls`, `native-tls` or `hyper-rustls` dependency. The crate offers a `reqwest-rustls` feature. So an `https://` Collector endpoint probably cannot be reached until that feature is enabled. Not tested.
+2. **Core's exporter has no TLS support as built (measured).** `cargo tree --locked -p forumkit-telemetry -e normal,features` resolves
+   `reqwest 0.13.5` with only the `blocking` feature, and no `rustls`, `native-tls`, `hyper-tls` or `openssl` crate appears anywhere in the graph
+   (`Cargo.toml:25` sets `default-features = false` with `http-proto` + `reqwest-blocking-client`). Without a TLS backend `reqwest` cannot make an
+   `https://` request, so Core cannot reach the host Collector (TLS 1.3) until a rustls feature is enabled. The change is one line in the workspace
+   `Cargo.toml` (the `opentelemetry-otlp` crate offers `reqwest-rustls`) and belongs to the integration agent; it was **not made here**, and the
+   resulting client has not been exercised against the Collector. Client certificates (mTLS overlay) are a further, separate question.
 3. **Scrape target file.** `common.yaml` comments refer to `infrastructure/observability/host/README.md`, which does not exist. Something must write
    `/var/lib/forumkit-o11y/targets/core.yml` (the directory is created by `host/user-data.sh.tpl:25`) with Core's private address on 7070. A's rule `core_metrics` allows Collector → Core only on that port.
 4. **Token distribution** for every pusher (BFF, Identity, any worker). Secret ARN only; never the value in config, logs or fixtures.

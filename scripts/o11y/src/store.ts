@@ -2,6 +2,7 @@ import { copyFile, mkdir, readdir, readFile, rename, rm, writeFile } from 'node:
 import { join } from 'node:path';
 import { fail, redact } from './errors';
 import {
+  copyByteRange,
   type Exec,
   ensureDir,
   exists,
@@ -38,6 +39,8 @@ export interface ArchiveStore {
   getToFile(key: string, versionId: string, destination: string): Promise<void>;
   getBytes(key: string, versionId: string): Promise<Uint8Array>;
   list(prefix: string): Promise<string[]>;
+  /** Every stored version (and delete marker) of exactly this key. A write-once key has exactly one. */
+  versions(key: string): Promise<string[]>;
   /** Remove abandoned partial uploads below a prefix; returns how many were aborted. */
   abortIncomplete(prefix: string): Promise<number>;
   /** Permanently remove a version. Only the lock-holding retention controller may call this. */
@@ -100,7 +103,7 @@ export class LocalArchiveStore implements ArchiveStore {
       damaged[0] = (damaged[0] ?? 0) ^ 0xff;
       await writeFile(staged, damaged);
     }
-    const size = (await Bun.file(staged).arrayBuffer()).byteLength;
+    const size = Bun.file(staged).size;
     await rename(staged, join(directory, versionId));
     const stored: StoredObject = {
       key,
@@ -179,6 +182,17 @@ export class LocalArchiveStore implements ArchiveStore {
     return keys.sort();
   }
 
+  async versions(key: string): Promise<string[]> {
+    try {
+      return (await readdir(this.objectDir(key)))
+        .filter((name) => name.endsWith('.meta.json'))
+        .map((name) => name.slice(0, -'.meta.json'.length))
+        .sort();
+    } catch {
+      return [];
+    }
+  }
+
   async abortIncomplete(_prefix: string): Promise<number> {
     const directory = join(this.root, '.uploads');
     let names: string[];
@@ -223,7 +237,25 @@ export type S3StoreConfig = {
   readonly expectedAccountId: string;
   /** Writes stay disabled unless the operator explicitly enables them (default: false). */
   readonly allowWrites: boolean;
+  /** Objects at or above this size use multipart upload (default 64 MiB; single PutObject caps at 5 GiB). */
+  readonly multipartThresholdBytes?: number;
+  /** Multipart part size (default 64 MiB, minimum 5 MiB; raised automatically to stay within 10,000 parts). */
+  readonly partSizeBytes?: number;
+  /** Parts uploaded concurrently (default 4). Each in-flight part is staged on local disk. */
+  readonly partConcurrency?: number;
 };
+
+const MIB = 1024 * 1024;
+export const DEFAULT_MULTIPART_THRESHOLD = 64 * MIB;
+export const DEFAULT_PART_SIZE = 64 * MIB;
+export const MIN_PART_SIZE = 5 * MIB;
+export const MAX_PARTS = 10_000;
+
+/** Part size for an object of `size` bytes: the configured size, raised so the part count stays within S3's limit. */
+export function partSizeFor(size: number, configured: number = DEFAULT_PART_SIZE): number {
+  const wanted = Math.max(configured, MIN_PART_SIZE);
+  return Math.max(wanted, Math.ceil(size / (MAX_PARTS - 1)));
+}
 
 /**
  * S3 adapter built on the aws CLI with an instance/assumed role (no static keys). It verifies the caller's
@@ -306,6 +338,35 @@ export class S3ArchiveStore implements ArchiveStore {
 
   async putFile(key: string, path: string, input: PutInput): Promise<StoredObject> {
     this.assertWritable();
+    const size = Bun.file(path).size;
+    const threshold = this.config.multipartThresholdBytes ?? DEFAULT_MULTIPART_THRESHOLD;
+    const versionId =
+      size >= threshold
+        ? await this.putMultipart(key, path, size, input)
+        : await this.putSingle(key, path, input);
+    return { key, versionId, size, sha256: input.sha256, metadata: input.metadata };
+  }
+
+  private metadataArgument(input: PutInput): string {
+    return [
+      `sha256=${input.sha256}`,
+      ...Object.entries(input.metadata).map(([k, v]) => `${k}=${v}`),
+    ].join(',');
+  }
+
+  private requireVersionId(output: string): string {
+    const parsed = JSON.parse(output) as { VersionId?: string };
+    if (parsed.VersionId === undefined) {
+      throw fail(
+        'integrity',
+        'no_version_id',
+        'S3 did not return a version ID; bucket versioning is required',
+      );
+    }
+    return parsed.VersionId;
+  }
+
+  private async putSingle(key: string, path: string, input: PutInput): Promise<string> {
     const output = await this.aws([
       's3api',
       'put-object',
@@ -324,27 +385,135 @@ export class S3ArchiveStore implements ArchiveStore {
       '--if-none-match',
       '*',
       '--metadata',
-      [
-        `sha256=${input.sha256}`,
-        ...Object.entries(input.metadata).map(([k, v]) => `${k}=${v}`),
-      ].join(','),
+      this.metadataArgument(input),
     ]);
-    const parsed = JSON.parse(output) as { VersionId?: string };
-    if (parsed.VersionId === undefined) {
-      throw fail(
-        'integrity',
-        'no_version_id',
-        'S3 did not return a version ID; bucket versioning is required',
-      );
+    return this.requireVersionId(output);
+  }
+
+  /**
+   * Multipart upload for objects beyond a single PutObject. The write-once guarantee moves to the completion:
+   * `CompleteMultipartUpload` carries `If-None-Match: *`, so a key that already exists is refused (412) and the
+   * parts are aborted, never silently replaced. Any failure aborts the upload so no orphaned parts keep billing.
+   * A crash leaves an incomplete upload that `abortIncomplete` removes before the next attempt (parts are not
+   * resumed: a retry re-uploads from the start, which keeps the sequence simple and verifiable).
+   */
+  private async putMultipart(
+    key: string,
+    path: string,
+    size: number,
+    input: PutInput,
+  ): Promise<string> {
+    const partSize = partSizeFor(size, this.config.partSizeBytes);
+    const partCount = Math.max(1, Math.ceil(size / partSize));
+    const created = JSON.parse(
+      await this.aws([
+        's3api',
+        'create-multipart-upload',
+        '--bucket',
+        this.config.bucket,
+        '--key',
+        key,
+        '--checksum-algorithm',
+        'SHA256',
+        '--server-side-encryption',
+        'aws:kms',
+        '--ssekms-key-id',
+        this.config.kmsKeyArn,
+        '--metadata',
+        this.metadataArgument(input),
+      ]),
+    ) as { UploadId?: string };
+    const uploadId = created.UploadId;
+    if (uploadId === undefined) {
+      throw fail('integrity', 'no_upload_id', 'S3 did not return a multipart upload ID');
     }
-    const size = (await Bun.file(path).arrayBuffer()).byteLength;
-    return {
-      key,
-      versionId: parsed.VersionId,
-      size,
-      sha256: input.sha256,
-      metadata: input.metadata,
-    };
+    const scratch = join(
+      process.env['TMPDIR'] ?? '/tmp',
+      `o11y-mpu-${sha256Bytes(key).slice(0, 12)}-${crypto.randomUUID()}`,
+    );
+    await mkdir(scratch, { recursive: true, mode: 0o700 });
+    try {
+      const parts: { ETag: string; PartNumber: number; ChecksumSHA256: string }[] = new Array(
+        partCount,
+      );
+      let next = 0;
+      const worker = async (): Promise<void> => {
+        for (;;) {
+          const index = next;
+          next += 1;
+          if (index >= partCount) {
+            return;
+          }
+          const start = index * partSize;
+          const piece = join(scratch, `part-${index + 1}`);
+          await copyByteRange(path, start, Math.min(size, start + partSize), piece);
+          try {
+            const uploaded = JSON.parse(
+              await this.aws([
+                's3api',
+                'upload-part',
+                '--bucket',
+                this.config.bucket,
+                '--key',
+                key,
+                '--upload-id',
+                uploadId,
+                '--part-number',
+                String(index + 1),
+                '--body',
+                piece,
+                '--checksum-algorithm',
+                'SHA256',
+              ]),
+            ) as { ETag?: string; ChecksumSHA256?: string };
+            if (uploaded.ETag === undefined || uploaded.ChecksumSHA256 === undefined) {
+              throw fail('integrity', 'part_unverified', `part ${index + 1} was not acknowledged`);
+            }
+            parts[index] = {
+              ETag: uploaded.ETag,
+              PartNumber: index + 1,
+              ChecksumSHA256: uploaded.ChecksumSHA256,
+            };
+          } finally {
+            await rm(piece, { force: true });
+          }
+        }
+      };
+      const concurrency = Math.max(1, Math.min(this.config.partConcurrency ?? 4, partCount));
+      await Promise.all(Array.from({ length: concurrency }, () => worker()));
+
+      const manifestFile = join(scratch, 'parts.json');
+      await writeFile(manifestFile, JSON.stringify({ Parts: parts }), { mode: 0o600 });
+      const completed = await this.aws([
+        's3api',
+        'complete-multipart-upload',
+        '--bucket',
+        this.config.bucket,
+        '--key',
+        key,
+        '--upload-id',
+        uploadId,
+        '--multipart-upload',
+        `file://${manifestFile}`,
+        '--if-none-match',
+        '*',
+      ]);
+      return this.requireVersionId(completed);
+    } catch (error) {
+      await this.aws([
+        's3api',
+        'abort-multipart-upload',
+        '--bucket',
+        this.config.bucket,
+        '--key',
+        key,
+        '--upload-id',
+        uploadId,
+      ]).catch(() => undefined);
+      throw error;
+    } finally {
+      await rm(scratch, { recursive: true, force: true });
+    }
   }
 
   async putBytes(key: string, bytes: Uint8Array, input: PutInput): Promise<StoredObject> {
@@ -439,6 +608,25 @@ export class S3ArchiveStore implements ArchiveStore {
     ]);
     const parsed = JSON.parse(output || '{}') as { Contents?: { Key: string }[] };
     return (parsed.Contents ?? []).map((entry) => entry.Key).sort();
+  }
+
+  async versions(key: string): Promise<string[]> {
+    const output = await this.aws([
+      's3api',
+      'list-object-versions',
+      '--bucket',
+      this.config.bucket,
+      '--prefix',
+      key,
+    ]);
+    const parsed = JSON.parse(output.trim() === '' ? '{}' : output) as {
+      Versions?: { Key: string; VersionId: string }[];
+      DeleteMarkers?: { Key: string; VersionId: string }[];
+    };
+    return [...(parsed.Versions ?? []), ...(parsed.DeleteMarkers ?? [])]
+      .filter((entry) => entry.Key === key)
+      .map((entry) => entry.VersionId)
+      .sort();
   }
 
   async abortIncomplete(prefix: string): Promise<number> {

@@ -24,7 +24,7 @@ secret comes from, not its value.
 
 ## Where infrastructure invokes the controller
 
-The cloud lifecycle controller (FK-003A, `scripts/cloud`) calls `scripts/o11y/controller` with three commands; the controller runs
+The cloud lifecycle controller (FK-003A, `scripts/cloud`) calls `scripts/o11y/controller` (installed on the host as `forumkit-o11y-controller`) with three commands; the controller runs
 **on this host**, so the call has to travel there (SSM Run Command is the intended transport). See `CONTRACT.md` for the exact flags,
 JSON shapes, exit codes and the lock/fencing rules.
 
@@ -33,13 +33,13 @@ JSON shapes, exit codes and the lock/fencing rules.
 | `scripts/cloud` mode transition to `dead` | `controller inspect --env <env> --json` | preflight, before application intake closes |
 | `scripts/cloud` mode transition to `dead` | `controller freeze --env <env> --operation-id … --execution-id … --fencing-generation … --json` | host running: nested freeze under the Cloud-owned lock |
 | `scripts/cloud` after freeze or before adoption | `controller verify-manifest --env <env> --manifest-id <id> --json` | prove the archive before removing compute |
-| Scheduled backup (later) | `bun scripts/o11y/src/cli.ts <env> backup --operation-id …` | standalone; takes the Cloud lock itself through `operation-lock acquire` |
+| Scheduled backup (later) | `forumkit-o11y <env> backup --operation-id …` | standalone; takes the Cloud lock itself through `operation-lock acquire` |
 
 ## Open items for this host (not done)
 
-1. **Bun is not installed by `user-data.sh.tpl`.** The controller is TypeScript run by Bun (repo rule: no Node.js runtime). The release artifact
-   must carry a pinned, checksum-verified Bun binary (or a `bun build --compile` executable), or the host cannot run the controller.
+1. ~~Bun is not installed~~ **Resolved:** the release artifact (`scripts/o11y/release.sh`) carries compiled executables; `user-data.sh.tpl` verifies
+   `SHA256SUMS` and installs `forumkit-o11y` and `forumkit-o11y-controller`. Verified to run with no Bun on `PATH`; arm64 build exists but was not executed.
 2. **No transport from A's controller to the host** is implemented. A's adapter currently executes `scripts/o11y/controller` on its own machine.
-3. `O11Y_INSTANCE_ID` / `O11Y_VOLUME_IDS` must be supplied (from IMDS and the attached volume) so manifests carry the host identity A compares.
-4. The TLS server certificate and token are fetched once at boot; rotation without a restart is untested.
+3. `O11Y_INSTANCE_ID` / `O11Y_VOLUME_IDS` are now written to `host.env` by the template (IMDS instance ID; the data volume ID from the NVMe serial of the data device). Untested on EC2: a device whose serial is not `vol…` makes the template fail closed.
+4. Secrets are fetched once at boot. Rotation without a restart works only with directory mounts and rename-into-place; both are now the layout (measured: token 0 s, certificate 61 s). Nothing triggers rotation yet; that is A's secret-distribution decision.
 5. Image delivery without public egress (ECR mirror or approved path) is undecided.

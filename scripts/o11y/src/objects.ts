@@ -13,7 +13,13 @@ export interface ObjectSource {
   readonly description: string;
   /** True when the store is not independently durable (a directory), so backup must copy the bytes. */
   readonly needsCopy: boolean;
-  listCurrent(): Promise<ObjectEntry[]>;
+  /**
+   * `known` maps `<key>@<versionId>` to a SHA-256 already verified in an earlier backup. S3 versions are immutable,
+   * so a hash recorded for an exact (key, version) never needs recomputing; only new versions are read.
+   */
+  listCurrent(known?: ReadonlyMap<string, string>): Promise<ObjectEntry[]>;
+  /** Number of current entries, without reading object bytes. */
+  countCurrent(): Promise<number>;
   readTo(entry: Extract<ObjectEntry, { kind: 'object' }>, destination: string): Promise<void>;
 }
 
@@ -42,6 +48,10 @@ export class DirObjectSource implements ObjectSource {
 
   constructor(private readonly root: string) {
     this.description = `dir:${root}`;
+  }
+
+  async countCurrent(): Promise<number> {
+    return (await treeInventory(this.root)).length;
   }
 
   async listCurrent(): Promise<ObjectEntry[]> {

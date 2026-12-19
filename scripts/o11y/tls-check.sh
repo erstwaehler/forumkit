@@ -86,7 +86,8 @@ cp "${WORK}/ca.crt" "${WORK}/tls/client-ca.crt"
 CA="${WORK}/ca.crt"
 TOKEN="$(openssl rand -hex 24)"
 WRONG_TOKEN="$(openssl rand -hex 24)"
-printf '%s' "${TOKEN}" >"${WORK}/ingest-token"
+mkdir -p "${WORK}/ingest"
+printf '%s' "${TOKEN}" >"${WORK}/ingest/token"
 
 # Test-local exporter override (see header). Applied last so it wins over common.yaml.
 cat >"${WORK}/override/debug.yaml" <<'YAML'
@@ -221,7 +222,7 @@ start_collector() { # profile -> sets START_MS_<profile>
     -v "${WORK}/override:/etc/otelcol-test:ro" \
     -v "${WORK}/queue:/var/lib/otelcol/queue" \
     -v "${WORK}/targets:/etc/otelcol/targets:ro" \
-    -v "${WORK}/ingest-token:/run/secrets/o11y-ingest-token:ro" \
+    -v "${WORK}/ingest:/run/secrets/ingest:ro" \
     -v "${WORK}/tls:/run/secrets/tls:ro" \
     "${IMAGE}" "${cmd[@]}" >/dev/null
   local deadline=$((began + 60000))

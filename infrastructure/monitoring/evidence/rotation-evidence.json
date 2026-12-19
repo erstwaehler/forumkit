@@ -1,0 +1,60 @@
+{
+  "schema": 1,
+  "ran_at": "2026-12-19T19:31:59Z",
+  "collector_image": "docker.io/otel/opentelemetry-collector-contrib@sha256:3e18fe04181de50bdd72e23ad4a4d6214b54351e63d496f1c58127cc4541ad7f",
+  "note": "Throwaway PKI and tokens, loopback ports, debug exporter, no AWS. Seconds are wall-clock to observe the change; \"never\" means not observed within the limit.",
+  "summary": {
+    "token_in_place_seconds": "new accepted after 0s; old token now HTTP 401",
+    "token_rename_file_mount_seconds": "never",
+    "token_rename_dir_mount_seconds": "0",
+    "cert_without_reload_seconds": "never",
+    "cert_with_reload_seconds": "2",
+    "production_config_cert_seconds": "61",
+    "production_config_token_seconds": "0",
+    "all_expectations_held": true
+  },
+  "scenarios": [
+    {
+      "scenario": "token overwritten in place (file mount)",
+      "expectation": "new token accepted without restart, old token refused",
+      "observed": "new accepted after 0s; old token now HTTP 401",
+      "as_expected": true,
+      "detail": "same inode, fsnotify on the file"
+    },
+    {
+      "scenario": "token replaced by atomic rename (file mount)",
+      "expectation": "MEASURED: a single-file bind mount pins the old inode, so the rename is not seen",
+      "observed": "new token accepted: never",
+      "as_expected": true,
+      "detail": "NOT picked up: rotation by rename needs a restart or a directory mount"
+    },
+    {
+      "scenario": "token replaced by atomic rename (directory mount)",
+      "expectation": "MEASURED: the file lives in a mounted directory",
+      "observed": "new accepted after 0s; old token now HTTP 401",
+      "as_expected": true,
+      "detail": "picked up without restart"
+    },
+    {
+      "scenario": "server certificate replaced (no reload_interval)",
+      "expectation": "MEASURED: without reload_interval the certificate is read once at start",
+      "observed": "serving the new certificate: never",
+      "as_expected": true,
+      "detail": "NOT reloaded: rotation needs a restart"
+    },
+    {
+      "scenario": "server certificate replaced (reload_interval: 2s)",
+      "expectation": "new certificate served within the interval, no restart",
+      "observed": "serving the new certificate: 2s",
+      "as_expected": true,
+      "detail": "tls.reload_interval on both receivers"
+    },
+    {
+      "scenario": "production configuration as shipped (reload_interval: 1m, directory mounts)",
+      "expectation": "rotated certificate served within about one minute and rotated token accepted, no restart",
+      "observed": "certificate after 61s; token after 0s",
+      "as_expected": true,
+      "detail": "no override files, no restart"
+    }
+  ]
+}

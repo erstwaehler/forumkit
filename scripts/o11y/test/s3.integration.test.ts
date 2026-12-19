@@ -7,7 +7,7 @@ import { capture } from '../src/ops';
 import { restore } from '../src/restore';
 import { S3ObjectSource, S3ObjectStage } from '../src/s3-objects';
 import { S3ArchiveStore } from '../src/store';
-import { type Exec, sha256Bytes, systemExec, treeInventory } from '../src/util';
+import { type Exec, sha256Bytes, sha256File, systemExec, treeInventory } from '../src/util';
 import { LOCAL_S3_ENV, LOCAL_S3_UNSET_ENV } from '../src/wiring';
 import { FakeHarness, type Fixture, makeFixture } from './helpers';
 
@@ -121,7 +121,11 @@ type S3Fixture = Fixture & {
 };
 
 async function makeS3Fixture(
-  options: { environment?: 'dev' | 'prod'; bucket?: string } = {},
+  options: {
+    environment?: 'dev' | 'prod';
+    bucket?: string;
+    store?: Partial<ConstructorParameters<typeof S3ArchiveStore>[0]>;
+  } = {},
 ): Promise<S3Fixture> {
   const fixture = await makeFixture(
     options.environment === undefined ? {} : { environment: options.environment },
@@ -129,7 +133,14 @@ async function makeS3Fixture(
   const bucket = options.bucket ?? (await makeBucket('archive'));
   let current: Fault | undefined;
   const s3 = new S3ArchiveStore(
-    { bucket, region: REGION, kmsKeyArn: KMS, expectedAccountId: ACCOUNT, allowWrites: true },
+    {
+      bucket,
+      region: REGION,
+      kmsKeyArn: KMS,
+      expectedAccountId: ACCOUNT,
+      allowWrites: true,
+      ...(options.store ?? {}),
+    },
     s3Exec(() => current),
   );
   return {
@@ -211,29 +222,54 @@ suite('S3 archive adapter against a local S3-compatible service', () => {
     expect(report.passed).toBe(true);
   }, 900_000);
 
-  it.concurrent('refuses a tampered manifest, including one re-sealed by the attacker when the approved digest is pinned', async () => {
+  it.concurrent('refuses a manifest that gained a second version, and a re-sealed forgery unless the approved digest is pinned', async () => {
     const fixture = await makeS3Fixture();
     const manifest = await capture(fixture.ctx, 'backup');
     const key = manifestKey('forumkit-o11y', 'dev', manifest.backup_id);
-
-    // 1. Bytes changed without re-sealing: the sealed digest no longer matches.
     const head = await fixture.s3.head(key);
-    const original = new TextDecoder().decode(
-      await fixture.s3.getBytes(key, head?.versionId ?? ''),
-    );
+    const originalVersion = head?.versionId ?? '';
+    const original = new TextDecoder().decode(await fixture.s3.getBytes(key, originalVersion));
+
+    // 1. Anyone with PutObject adds a second version of the write-once manifest key: refused outright, whether or
+    //    not the new bytes are internally consistent. "Latest version" is never trusted.
     await putObject(fixture.bucket, key, original.replace('"kind": "backup"', '"kind": "freeze"'));
     await expectIntegrity(
       restore(fixture.ctx, new FakeHarness(), { manifestId: manifest.backup_id }),
-      'manifest_digest',
+      'manifest_versions',
     );
 
-    // 2. Re-sealed forgery: internally consistent, so only the operator's approved digest catches it.
+    // 2. An attacker who can also delete the original version leaves a single, re-sealed, internally consistent
+    //    forgery. Only the operator's approved digest can catch it.
+    await admin(
+      's3api',
+      'delete-object',
+      '--bucket',
+      fixture.bucket,
+      '--key',
+      key,
+      '--version-id',
+      originalVersion,
+    );
+    // delete the first forged version too, then publish one consistent forgery
+    const remaining = await fixture.s3.versions(key);
+    for (const version of remaining) {
+      await admin(
+        's3api',
+        'delete-object',
+        '--bucket',
+        fixture.bucket,
+        '--key',
+        key,
+        '--version-id',
+        version,
+      );
+    }
     const forged = JSON.parse(original) as Record<string, unknown>;
     forged['expires_at'] = '2099-01-01T00:00:00.000Z';
     const { sealManifest } = await import('../src/manifest');
     const { manifest_sha256: _drop, ...body } = forged as unknown as { manifest_sha256: string };
-    const resealed = sealManifest(body as never);
-    await putObject(fixture.bucket, key, JSON.stringify(resealed));
+    await putObject(fixture.bucket, key, JSON.stringify(sealManifest(body as never)));
+    expect(await fixture.s3.versions(key)).toHaveLength(1);
     await expectIntegrity(
       restore(fixture.ctx, new FakeHarness(), {
         manifestId: manifest.backup_id,
@@ -502,6 +538,32 @@ suite('S3-resident Loki/Tempo object stores (pinned versions, staged restore)', 
     await expect(stage.materialize([])).rejects.toThrow('already contains objects');
   }, 900_000);
 
+  it.concurrent('a second backup reuses the verified hashes of unchanged versions and reads only what is new', async () => {
+    const { loki, tempo, ctx } = await withS3Objects();
+    await putObject(loki, 'chunks/a', 'a-v1');
+    await putObject(loki, 'chunks/b', 'b-v1');
+    await putObject(tempo, 'blocks/t1/data', 't1');
+    const lokiSource = ctx.objects.loki as S3ObjectSource;
+    await capture(ctx, 'backup');
+    expect(lokiSource.lastRun).toEqual({ hashed: 2, reused: 0 });
+
+    // One new object and one new version of an existing key; chunks/b is unchanged.
+    await putObject(loki, 'chunks/c', 'c-v1');
+    await putObject(loki, 'chunks/a', 'a-v2');
+    const second = await capture(ctx, 'backup');
+    expect(lokiSource.lastRun).toEqual({ hashed: 2, reused: 1 });
+
+    // The reused hash is correct: the staged restore re-hashes every object and passes.
+    const report = await restore(ctx, new FakeHarness(), {
+      manifestId: second.backup_id,
+      restoreId: 'rs-reuse',
+    });
+    expect(report.passed).toBe(true);
+    expect(report.checks.find((c) => c.name === 'objects:loki')?.detail).toContain(
+      '3 pinned versions',
+    );
+  }, 900_000);
+
   it.concurrent('a recorded version that no longer exists fails the restore closed (object_version_unavailable)', async () => {
     const { loki, ctx } = await withS3Objects();
     const versionId = await putObject(loki, 'chunks/a', 'a-v1');
@@ -522,5 +584,117 @@ suite('S3-resident Loki/Tempo object stores (pinned versions, staged restore)', 
       'object_version_unavailable',
     );
     expect(error.exitCode).toBe(5);
+  }, 900_000);
+});
+
+const MIB = 1024 * 1024;
+
+async function incompleteUploads(bucket: string): Promise<number> {
+  const out = JSON.parse(
+    (await admin('s3api', 'list-multipart-uploads', '--bucket', bucket)) || '{}',
+  ) as { Uploads?: unknown[] };
+  return out.Uploads?.length ?? 0;
+}
+
+suite('multipart upload with conditional complete against a local S3-compatible service', () => {
+  const multipart = { multipartThresholdBytes: MIB, partSizeBytes: 5 * MIB, partConcurrency: 3 };
+
+  async function bigFile(
+    directory: string,
+    bytes: number,
+  ): Promise<{ path: string; sha256: string }> {
+    const data = new Uint8Array(bytes);
+    for (let i = 0; i < data.length; i += 1) {
+      data[i] = (i * 17 + Math.floor(i / MIB)) % 253;
+    }
+    const path = join(directory, `big-${unique()}.bin`);
+    await Bun.write(path, data);
+    return { path, sha256: sha256Bytes(data) };
+  }
+
+  it.concurrent('uploads in parts, stores the bytes exactly, keeps one version and leaves no incomplete upload', async () => {
+    const fixture = await makeS3Fixture({ store: multipart });
+    const file = await bigFile(fixture.root, 12 * MIB + 123);
+    const key = 'forumkit-o11y/dev/assets/op/big.tar.gz';
+    const stored = await fixture.s3.putFile(key, file.path, {
+      sha256: file.sha256,
+      metadata: { operation: 'op', role: 'big' },
+    });
+    expect(stored.size).toBe(12 * MIB + 123);
+    const head = await fixture.s3.head(key);
+    expect(head?.versionId).toBe(stored.versionId);
+    expect(head?.sha256).toBe(file.sha256);
+    expect(head?.size).toBe(12 * MIB + 123);
+    // A multipart ETag ends in -<parts>: this object really was uploaded in 3 parts.
+    const raw = JSON.parse(
+      await admin('s3api', 'head-object', '--bucket', fixture.bucket, '--key', key),
+    ) as { ETag: string };
+    expect(raw.ETag).toMatch(/-3"$/);
+    // Download and re-hash: the stored bytes are exactly the file.
+    const downloaded = join(fixture.root, 'downloaded.bin');
+    await fixture.s3.getToFile(key, stored.versionId, downloaded);
+    expect(await sha256File(downloaded)).toBe(file.sha256);
+    expect((await listing(fixture.bucket, key)).versions).toHaveLength(1);
+    expect(await incompleteUploads(fixture.bucket)).toBe(0);
+  }, 900_000);
+
+  it.concurrent('refuses to replace an existing key at completion and leaves nothing behind', async () => {
+    const fixture = await makeS3Fixture({ store: multipart });
+    const first = await bigFile(fixture.root, 7 * MIB);
+    const second = await bigFile(fixture.root, 9 * MIB);
+    const key = 'forumkit-o11y/dev/assets/op/once.tar.gz';
+    const stored = await fixture.s3.putFile(key, first.path, {
+      sha256: first.sha256,
+      metadata: {},
+    });
+    await expect(
+      fixture.s3.putFile(key, second.path, { sha256: second.sha256, metadata: {} }),
+    ).rejects.toThrow('PreconditionFailed');
+    // Still exactly the first version, with the first bytes; the failed upload was aborted.
+    const after = await listing(fixture.bucket, key);
+    expect(after.versions).toEqual([`${key}@${stored.versionId}`]);
+    expect(await incompleteUploads(fixture.bucket)).toBe(0);
+    const downloaded = join(fixture.root, 'still-first.bin');
+    await fixture.s3.getToFile(key, stored.versionId, downloaded);
+    expect(await sha256File(downloaded)).toBe(first.sha256);
+  }, 900_000);
+
+  it.concurrent('a failure part-way through aborts the upload: no object, no incomplete upload', async () => {
+    const fixture = await makeS3Fixture({ store: multipart });
+    const file = await bigFile(fixture.root, 12 * MIB);
+    let parts = 0;
+    fixture.setFault((command) => {
+      if (command.includes('upload-part')) {
+        parts += 1;
+        if (parts === 2) {
+          throw new Error('connection reset');
+        }
+      }
+    });
+    const key = 'forumkit-o11y/dev/assets/op/broken.tar.gz';
+    await expect(
+      fixture.s3.putFile(key, file.path, { sha256: file.sha256, metadata: {} }),
+    ).rejects.toThrow();
+    expect(await fixture.s3.head(key)).toBeUndefined();
+    expect(await incompleteUploads(fixture.bucket)).toBe(0);
+    // A retry from the start succeeds.
+    fixture.setFault(undefined);
+    const stored = await fixture.s3.putFile(key, file.path, { sha256: file.sha256, metadata: {} });
+    expect(stored.size).toBe(12 * MIB);
+  }, 900_000);
+
+  it.concurrent('backup and restore work when every archive object goes through multipart', async () => {
+    const fixture = await makeS3Fixture({ store: { ...multipart, multipartThresholdBytes: 1 } });
+    const manifest = await capture(fixture.ctx, 'backup');
+    const asset = manifest.components.prometheus.archive;
+    const raw = JSON.parse(
+      await admin('s3api', 'head-object', '--bucket', fixture.bucket, '--key', asset.key),
+    ) as { ETag: string };
+    expect(raw.ETag).toMatch(/-1"$/);
+    expect(await incompleteUploads(fixture.bucket)).toBe(0);
+    const report = await restore(fixture.ctx, new FakeHarness(), {
+      manifestId: manifest.backup_id,
+    });
+    expect(report.passed).toBe(true);
   }, 900_000);
 });

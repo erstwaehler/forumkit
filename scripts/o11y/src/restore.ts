@@ -65,6 +65,17 @@ export async function loadManifest(
   if (head === undefined) {
     throw fail('integrity', 'manifest_missing', 'manifest not found in this environment archive');
   }
+  // Manifests are write-once. A second version of the key means somebody wrote to it after publication:
+  // refuse it rather than trust "latest". (An attacker who also deletes the original version is caught by the
+  // sealed digest and by the approved digest pin, `--expect-sha256`.)
+  const versions = await ctx.archive.versions(key);
+  if (versions.length !== 1 || versions[0] !== head.versionId) {
+    throw fail(
+      'integrity',
+      'manifest_versions',
+      `manifest key has ${versions.length} versions; a write-once manifest must have exactly one`,
+    );
+  }
   const bytes = await ctx.archive.getBytes(key, head.versionId);
   const manifest = parseManifest(new TextDecoder().decode(bytes));
   return { manifest, key };

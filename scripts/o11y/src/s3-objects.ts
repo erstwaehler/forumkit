@@ -76,18 +76,35 @@ export class S3ObjectSource implements ObjectSource {
     this.description = describeLocation(location);
   }
 
-  async listCurrent(): Promise<ObjectEntry[]> {
+  /** What the last `listCurrent` did: how many versions were read and hashed, and how many hashes were reused. */
+  lastRun = { hashed: 0, reused: 0 };
+
+  async countCurrent(): Promise<number> {
+    return currentStateFromVersions(await listVersions(this.s3, this.location)).length;
+  }
+
+  async listCurrent(known: ReadonlyMap<string, string> = new Map()): Promise<ObjectEntry[]> {
     const listing = await listVersions(this.s3, this.location);
     const current = currentStateFromVersions(listing);
     const entries: ObjectEntry[] = [];
+    this.lastRun = { hashed: 0, reused: 0 };
     for (const item of current) {
       const key = item.key.slice(this.location.prefix.length);
       if (item.kind === 'delete_marker') {
         entries.push({ key, kind: 'delete_marker', version_id: item.versionId });
         continue;
       }
-      // A recorded checksum is a claim until the bytes agree: hash the exact version we pin.
-      const sha256 = await hashVersion(this.s3, this.location, key, item.versionId, this.scratch);
+      // A version never changes, so a hash verified for this exact (key, version) in an earlier backup is reused.
+      // Anything new is read and hashed here: a recorded checksum is only a claim until the bytes agree.
+      const cached = known.get(`${key}@${item.versionId}`);
+      let sha256: string;
+      if (cached === undefined) {
+        sha256 = await hashVersion(this.s3, this.location, key, item.versionId, this.scratch);
+        this.lastRun.hashed += 1;
+      } else {
+        sha256 = cached;
+        this.lastRun.reused += 1;
+      }
       entries.push({
         key,
         kind: 'object',

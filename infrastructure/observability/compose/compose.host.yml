@@ -12,11 +12,14 @@ services:
       - "${O11Y_COLLECTOR_BIND:?private IPv4 of the observability host}:4317:4317"
       - "${O11Y_COLLECTOR_BIND}:4318:4318"
       - "127.0.0.1:13133:13133"
-    volumes:
+    # Secrets are mounted as DIRECTORIES, never as single files: a single-file bind mount pins the old inode, so a
+    # token replaced by atomic rename (how secret agents rotate) would never be seen (measured by
+    # scripts/o11y/rotation-check.sh). `!override` also drops the local profile's single-file token mount.
+    volumes: !override
       - ${O11Y_CONFIG_DIR:-../config}/collector:/etc/otelcol:ro,z
       - ${O11Y_DATA_DIR}/data/collector:/var/lib/otelcol/queue:Z
       - ${O11Y_DATA_DIR}/targets:/etc/otelcol/targets:ro,z
-      - ${O11Y_SECRETS_DIR}/ingest-token:/run/secrets/o11y-ingest-token:ro,z
+      - ${O11Y_SECRETS_DIR}/ingest:/run/secrets/ingest:ro,z
       - ${O11Y_SECRETS_DIR}/tls:/run/secrets/tls:ro,z
     command:
       - --config=/etc/otelcol/common.yaml
