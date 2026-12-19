@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'bun:test';
+import { describe, expect, it, setDefaultTimeout } from 'bun:test';
 import { chmod, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { freeze, inspect, verifyManifest } from '../src/controller';
@@ -15,8 +15,11 @@ import {
 import { readJson, systemExec } from '../src/util';
 import { type Fixture, makeFixture } from './helpers';
 
-const FIXTURE = join(import.meta.dir, 'fixtures', 'fake-operation-lock.ts');
+const FIXTURE = join(import.meta.dir, 'fixtures', 'real-operation-lock.ts');
 const REPO = join(import.meta.dir, '..', '..', '..');
+
+// Every lock call starts A's real CLI code in two nested Bun processes, so a single case can take several seconds.
+setDefaultTimeout(60_000);
 
 async function expectKind(promise: Promise<unknown>, kind: string, code?: string): Promise<void> {
   try {
@@ -42,14 +45,15 @@ type Cloud = {
   record(): Promise<Record<string, unknown> | null>;
 };
 
-/** FK-003A's lock CLI stand-in behind the real adapter and a real subprocess. */
+/** FK-003A's real lock CLI code (over a directory store) behind the real adapter and a real subprocess. */
 async function makeCloud(root: string, fence?: FenceRequest, extraEnv = ''): Promise<Cloud> {
-  const stateFile = join(root, 'cloud-lock.json');
+  const store = join(root, 'cloud-store');
+  const stateFile = join(store, 'locks', 'dev.json');
   const logFile = join(root, 'cloud-lock.log');
   const command = join(root, 'operation-lock');
   await writeFile(
     command,
-    `#!/usr/bin/env bash\nexport FAKE_LOCK_FILE='${stateFile}' FAKE_LOCK_LOG='${logFile}' ${extraEnv}\nexec bun '${FIXTURE}' "$@"\n`,
+    `#!/usr/bin/env bash\nexport FAKE_LOCK_STORE='${store}' FAKE_LOCK_LOG='${logFile}' ${extraEnv}\nexec bun '${FIXTURE}' "$@"\n`,
   );
   await chmod(command, 0o755);
   const lock = new CloudOperationLock(systemExec, 'dev', command, fence);

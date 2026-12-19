@@ -55,9 +55,13 @@ Status: **FK-003C implements A's published contract** (`infrastructure/opentofu/
 fencing counter: A's `locks/<env>.json` in the bootstrap bucket. FK-003C has no cloud lock of its own, and the local file lock is
 used only when `O11Y_LOCK_COMMAND` is unset (development and tests; never prod).
 
-**Not yet verified against A's real code.** FK-003C tests drive its adapter through a faithful stand-in for `scripts/cloud/operation-lock`
-(`scripts/o11y/test/fixtures/fake-operation-lock.ts`, same commands, JSON handle and error codes as A's document). The first integration
-test must run the same cases against A's real CLI. Cases to run: `contract.test.ts` "cloud lock adapter" and "per-phase fencing".
+**Verified against A's real code (FK-003D).** The agreed version is `forumkit-lifecycle/v1`
+(`infrastructure/opentofu/docs/lifecycle-contract.md`), which supersedes the `interfaces.md` syntax above. `CloudOperationLock` now uses the v1
+syntax and envelope (FK-003A's `patches/fk-003c-cloud-lock-adapter-v1.diff`). The stand-in fixture was removed: `contract.test.ts` drives
+A's real `operation-lock` command code over a directory store (`scripts/o11y/test/fixtures/real-operation-lock.ts` →
+`scripts/cloud/src/testing/file-store-cli.ts`), and all 24 cases pass. `tests/lifecycle/freeze-blocks-teardown.test.ts` runs A's transition
+against this controller. Still open: in AWS the host can read but not write `locks/<env>.json`, so a nested freeze needs a read-only parent
+verifier instead of `assert` + `heartbeat` (see `docs/architecture/fk-003d-integration.md`).
 
 #### Where infrastructure invokes this controller
 

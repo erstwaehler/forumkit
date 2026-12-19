@@ -182,6 +182,16 @@ export const fromOwnerHandleJson = (value: unknown): LockHandle => {
   };
 };
 
+/** Owner flags of lifecycle contract v1 (replace the former --owner-handle JSON). */
+const ownerFlags = (handle: LockHandle): string[] => [
+  '--operation-id',
+  handle.operationId,
+  '--execution-id',
+  handle.executionId,
+  '--fencing-generation',
+  String(handle.fencingGeneration),
+];
+
 /** Operator-supplied proof for taking over a lock whose holder stopped without releasing it. */
 export type FenceRequest = {
   readonly priorExecutionId: string;
@@ -213,32 +223,39 @@ export class CloudOperationLock implements OperationLock {
   ) {}
 
   private async call(args: string[]): Promise<string> {
+    const unavailable = () =>
+      fail('lock', 'cloud_lock_unavailable', 'cloud operation lock is unavailable; failing closed');
     let result: Awaited<ReturnType<Exec>>;
     try {
       result = await this.exec([
         this.command,
         args[0] as string,
-        this.environment,
         ...args.slice(1),
+        '--env',
+        this.environment,
+        '--json',
       ]);
     } catch {
-      throw fail(
-        'lock',
-        'cloud_lock_unavailable',
-        'cloud operation lock is unavailable; failing closed',
-      );
+      throw unavailable();
     }
-    if (result.code === 0) {
-      return result.stdout;
-    }
-    let code = '';
+    // forumkit-lifecycle/v1: the last non-empty stdout line is the envelope, and it must agree with the exit code.
+    let envelope: { contract?: string; ok?: boolean; result?: unknown; error?: { code?: string } } =
+      {};
     try {
-      code = String(
-        (JSON.parse(result.stderr.trim().split('\n').pop() ?? '') as { error?: string }).error,
-      );
+      envelope = JSON.parse(result.stdout.trim().split('\n').filter(Boolean).pop() ?? '');
     } catch {
-      code = '';
+      throw unavailable();
     }
+    if (envelope.contract !== 'forumkit-lifecycle/v1' || typeof envelope.ok !== 'boolean') {
+      throw unavailable();
+    }
+    if (result.code === 0 && envelope.ok) {
+      return JSON.stringify(envelope.result ?? null);
+    }
+    if (result.code === 0 || envelope.ok) {
+      throw unavailable();
+    }
+    const code = envelope.error?.code ?? '';
     if (code === 'fenced') {
       throw fail('lock', 'fenced', 'this execution no longer owns the environment lock');
     }
@@ -252,11 +269,7 @@ export class CloudOperationLock implements OperationLock {
         'the prior controller cannot be proven terminated; refusing to take over the lock',
       );
     }
-    throw fail(
-      'lock',
-      'cloud_lock_unavailable',
-      'cloud operation lock is unavailable; failing closed',
-    );
+    throw unavailable();
   }
 
   private handleFrom(output: string, operationId: string): LockHandle {
@@ -278,7 +291,7 @@ export class CloudOperationLock implements OperationLock {
   }
 
   async read(): Promise<LockRecord | undefined> {
-    const out = (await this.call(['status'])).trim();
+    const out = (await this.call(['read'])).trim();
     if (out === '' || out === 'null') {
       return undefined;
     }
@@ -310,6 +323,8 @@ export class CloudOperationLock implements OperationLock {
       'acquire',
       '--operation-id',
       operationId,
+      '--execution-id',
+      executionId,
       '--owner',
       `forumkit-o11y:${executionId}`,
     ]);
@@ -338,8 +353,12 @@ export class CloudOperationLock implements OperationLock {
     }
     const out = await this.call([
       'fence',
-      '--prior-execution',
+      '--operation-id',
+      operationId,
+      '--prior-execution-id',
       this.fenceRequest.priorExecutionId,
+      '--execution-id',
+      executionId,
       '--owner',
       `forumkit-o11y:${executionId}`,
       '--confirm-prior-terminated',
@@ -350,13 +369,12 @@ export class CloudOperationLock implements OperationLock {
   }
 
   async assertOwned(handle: LockHandle): Promise<void> {
-    const json = JSON.stringify(toOwnerHandleJson(handle));
-    await this.call(['assert', '--owner-handle', json]);
-    await this.call(['heartbeat', '--owner-handle', json]);
+    await this.call(['assert', ...ownerFlags(handle)]);
+    await this.call(['heartbeat', ...ownerFlags(handle)]);
   }
 
   async release(handle: LockHandle): Promise<void> {
-    await this.call(['release', '--owner-handle', JSON.stringify(toOwnerHandleJson(handle))]);
+    await this.call(['release', ...ownerFlags(handle)]);
   }
 }
 
