@@ -3,7 +3,7 @@
 // replaces instance.json with a directory, so the controller's real atomic write after the
 // session exists fails. The controller must stop exactly its own session and leave nothing running.
 import assert from 'node:assert/strict';
-import { mkdir, readdir, readFile, readlink, rm } from 'node:fs/promises';
+import { mkdir, readdir, readFile, readlink, rename, rm, stat } from 'node:fs/promises';
 import { join } from 'node:path';
 import { Effect } from 'effect';
 import { instanceId, metadataFile, stateDirectory, targetFor } from '../../scripts/local-dev/model';
@@ -37,42 +37,74 @@ const livingFromState = async () => {
   return found;
 };
 
+// Prex keeps a stopped session's directory and output log, which names this worktree's instance.
+// That is durable evidence the failed invocation created a real session, even when recovery stops
+// it before `prex list` can observe it.
+const prexSessionRoot = join(
+  Bun.env['XDG_STATE_HOME'] || join(Bun.env['HOME'] ?? '', '.local/state'),
+  'prex/sessions',
+);
+const sessionDirectories = async () => new Set(await readdir(prexSessionRoot).catch(() => []));
+const createdSessionFor = async (existing: Set<string>) => {
+  for (const entry of await sessionDirectories()) {
+    if (existing.has(entry)) continue;
+    const log = await readFile(join(prexSessionRoot, entry, 'output.log'), 'utf8').catch(() => '');
+    if (log.includes(`/instances/${id}/`)) return entry;
+  }
+  return undefined;
+};
+
 const before = await prexSessions();
 assert.ok(!before.some((s) => s.name.startsWith(`forumkit-${id}-`)), 'stop this worktree first');
 const peers = before.map((s) => s.id);
+const existingDirectories = await sessionDirectories();
 const previous = await Effect.runPromise(
   json<{ token: string; phase: string }>(metadataFile(target)),
 ).catch(() => undefined);
-const child = run('dev', 'solver');
 const metadata = metadataFile(target);
+const captured = `${metadata}.startup-failure-test`;
+await rm(captured, { force: true });
+const child = run('dev', 'solver');
 let injected = false;
 let started = false;
-// Inject as soon as this invocation records `starting`, before `prex start` returns. Nothing reads
-// instance.json during startup, so the controller's next write is the post-session `running`
-// write, which must fail. Checking for the Prex session first raced that write.
-const deadline = Date.now() + 30 * 60_000;
-while (!injected && child.exitCode === null && Date.now() < deadline) {
-  const meta = await Effect.runPromise(json<{ phase: string; token: string }>(metadata)).catch(
-    () => undefined,
-  );
-  if (meta?.phase === 'starting' && meta.token !== previous?.token) {
-    await rm(metadata, { force: true });
-    await mkdir(metadata);
-    injected = true;
-    break;
+let exitCode: number;
+let stderr: string;
+try {
+  // Move the record aside atomically as soon as this invocation records `starting`, before
+  // `prex start` returns, then install a directory so the post-session `running` write fails.
+  // The moved copy shows which record was taken; if the controller had already committed
+  // `running`, it is restored so `down` can still stop the session, and the run is inconclusive.
+  const deadline = Date.now() + 30 * 60_000;
+  while (!injected && child.exitCode === null && Date.now() < deadline) {
+    const meta = await Effect.runPromise(json<{ phase: string; token: string }>(metadata)).catch(
+      () => undefined,
+    );
+    if (meta?.phase === 'starting' && meta.token !== previous?.token) {
+      await rename(metadata, captured);
+      const taken = await Effect.runPromise(json<{ phase: string; token: string }>(captured));
+      if (taken.phase !== 'starting' || taken.token !== meta.token) {
+        await rename(captured, metadata);
+        throw new Error('Inconclusive: the controller committed before injection; record restored');
+      }
+      await mkdir(metadata);
+      await rm(captured, { force: true });
+      injected = true;
+    } else await Bun.sleep(5);
   }
-  await Bun.sleep(5);
-}
-// The failure must happen after a real session exists, so observe it before the controller stops it.
-while (injected && !started && child.exitCode === null && Date.now() < deadline) {
-  started = (await prexSessions()).some((session) => session.name.startsWith(`forumkit-${id}-`));
-  if (!started) await Bun.sleep(5);
+  while (injected && !started && child.exitCode === null && Date.now() < deadline) {
+    started = (await prexSessions()).some((session) => session.name.startsWith(`forumkit-${id}-`));
+    if (!started) await Bun.sleep(5);
+  }
+  exitCode = await child.exited;
+  stderr = await new Response(child.stderr).text();
+  started ||= (await createdSessionFor(existingDirectories)) !== undefined;
+} finally {
+  // Remove only the test-owned directory; a file here is the controller's real record.
+  if (injected && (await stat(metadata).catch(() => undefined))?.isDirectory())
+    await rm(metadata, { recursive: true, force: true });
 }
 assert.ok(injected, 'startup metadata window was not observed');
-assert.ok(started, 'the current invocation must start a real Prex session before injection');
-const exitCode = await child.exited;
-const stderr = await new Response(child.stderr).text();
-await rm(metadata, { recursive: true, force: true });
+assert.ok(started, 'the current invocation must start a real Prex session before failing');
 assert.notEqual(exitCode, 0, 'startup must fail');
 assert.ok(
   /EISDIR|EEXIST|ENOTEMPTY|directory|rename/i.test(stderr),

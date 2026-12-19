@@ -5,9 +5,12 @@ import { stat } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { Effect } from 'effect';
 import { closeCoreServiceClients, getCoreServiceInfo } from '../../packages/sdk/src/core.server';
-import { isAuthenticationRejection, probeAuthentication } from '../../scripts/local-dev/database';
 import {
-  baseEnvironment,
+  isAuthenticationRejection,
+  probeAuthentication,
+  probeStatement,
+} from '../../scripts/local-dev/database';
+import {
   type Credentials,
   databaseName,
   instanceId,
@@ -93,14 +96,6 @@ await Effect.runPromise(
       for (const owner of configurations) {
         for (const service of ['core', 'identity'] as const) {
           for (const kind of ['app', 'migrator'] as const) {
-            const env = {
-              ...baseEnvironment(),
-              PGHOST: owner.app.host,
-              PGPORT: owner.admin.port,
-              PGUSER: roleName(owner, service, kind),
-              PGPASSWORD: owner.passwords[`${service}_${kind}`],
-              PGCONNECT_TIMEOUT: '3',
-            };
             for (const target of configurations) {
               for (const targetService of ['core', 'identity'] as const) {
                 const allowed = owner.id === target.id && service === targetService;
@@ -135,12 +130,23 @@ await Effect.runPromise(
               wrongPasswordDenials++;
             }
             if (kind === 'app') {
-              const ddl = yield* command(['psql', '-X', '-v', 'ON_ERROR_STOP=1'], {
-                env: { ...env, PGDATABASE: databaseName(owner, service) },
-                input: 'BEGIN; CREATE SCHEMA forbidden_runtime_schema; ROLLBACK;',
-                quiet: true,
-              }).pipe(Effect.match({ onSuccess: () => true, onFailure: () => false }));
-              assert.equal(ddl, false, 'runtime role must not create schemas');
+              // Only the server's permission-denied SQLSTATE proves the restriction; a refused
+              // connection or timeout must fail the run rather than pass it. The transaction is
+              // rolled back if creation unexpectedly succeeds.
+              const ddl = yield* probeStatement(
+                owner,
+                owner.app.host,
+                roleName(owner, service, kind),
+                databaseName(owner, service),
+                owner.passwords[`${service}_${kind}`],
+                'BEGIN; CREATE SCHEMA forbidden_runtime_schema; ROLLBACK;',
+              );
+              assert.equal(ddl.ok, false, 'runtime role must not create schemas');
+              assert.equal(
+                ddl.ok ? undefined : ddl.code,
+                '42501',
+                'schema creation must be denied',
+              );
             }
           }
         }

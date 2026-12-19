@@ -110,9 +110,93 @@ const databaseError = (error: unknown) => {
   return { message: 'Unknown PostgreSQL connection failure' };
 };
 
-// Uses the PostgreSQL protocol directly so startup failures retain their SQLSTATE. An explicit
-// password callback prevents ambient PGPASSWORD from being consulted; an empty callback result
-// exercises a password-required exchange without reusing any process environment credential.
+const PROBE_CONNECT_TIMEOUT_MS = 5_000;
+const PROBE_QUERY_TIMEOUT_MS = 5_000;
+const PROBE_CLOSE_TIMEOUT_MS = 2_000;
+
+// The pg driver falls back to PG* environment variables (PGSSLNEGOTIATION, PGOPTIONS,
+// PGREPLICATION, PGCLIENT_ENCODING, ...) for any option left falsy. The constructor resolves them
+// synchronously, so hiding them only for its duration isolates the probe without leaking the
+// change to concurrent code.
+const withoutPostgresEnvironment = <A>(construct: () => A): A => {
+  const hidden = Object.entries(process.env).filter(([key]) => key.startsWith('PG'));
+  for (const [key] of hidden) delete process.env[key];
+  try {
+    return construct();
+  } finally {
+    for (const [key, value] of hidden) process.env[key] = value;
+  }
+};
+
+// end() can wait on an unresponsive server; force the socket closed after a short grace period.
+const closeProbeClient = (client: Client) =>
+  Effect.promise(async () => {
+    const closed = client.end().then(
+      () => true,
+      () => true,
+    );
+    const finished = await Promise.race([
+      closed,
+      new Promise<false>((resolve) => setTimeout(() => resolve(false), PROBE_CLOSE_TIMEOUT_MS)),
+    ]);
+    if (!finished)
+      (
+        client as unknown as { connection?: { stream?: { destroy(): void } } }
+      ).connection?.stream?.destroy();
+  });
+
+export type StatementProbe = { ok: true } | { ok: false; code?: string; message: string };
+
+// Connects as a generated role over the PostgreSQL protocol so failures keep their SQLSTATE, and
+// runs one simple-protocol query. An explicit password callback prevents ambient PGPASSWORD from
+// being consulted; an empty callback result exercises a password-required exchange without reusing
+// any process credential. Construction errors and connection or query timeouts become
+// inconclusive failures, never defects; interruption is propagated.
+const withProbeClient = <A>(
+  c: Credentials,
+  host: string,
+  role: string,
+  database: string,
+  password: string | undefined,
+  use: (client: Client) => Promise<A>,
+): Effect.Effect<{ ok: true; value: A } | { ok: false; code?: string; message: string }, never> =>
+  Effect.gen(function* () {
+    const result = yield* Effect.exit(
+      Effect.acquireUseRelease(
+        Effect.try({
+          try: () =>
+            withoutPostgresEnvironment(
+              () =>
+                new Client({
+                  host,
+                  port: Number(localPort(c.admin.port)),
+                  user: role,
+                  database,
+                  password: async () => password ?? '',
+                  ssl: false,
+                  connectionTimeoutMillis: PROBE_CONNECT_TIMEOUT_MS,
+                  query_timeout: PROBE_QUERY_TIMEOUT_MS,
+                  application_name: 'forumkit-local-dev-auth-check',
+                }),
+            ),
+          catch: (error) => error,
+        }),
+        (connected) =>
+          Effect.tryPromise({
+            try: async () => {
+              await connected.connect();
+              return use(connected);
+            },
+            catch: (error) => error,
+          }),
+        closeProbeClient,
+      ),
+    );
+    if (Exit.isSuccess(result)) return { ok: true as const, value: result.value };
+    if (Cause.hasInterruptsOnly(result.cause)) return yield* Effect.interrupt;
+    return { ok: false as const, ...databaseError(Cause.squash(result.cause)) };
+  });
+
 export const probeAuthentication = (
   c: Credentials,
   host: string,
@@ -120,39 +204,41 @@ export const probeAuthentication = (
   database: string,
   password: string | undefined,
 ): Effect.Effect<AuthenticationProbe, never> =>
-  Effect.gen(function* () {
-    const client = new Client({
-      host,
-      port: Number(localPort(c.admin.port)),
-      user: role,
-      database,
-      password: async () => password ?? '',
-      ssl: false,
-      connectionTimeoutMillis: 5_000,
-      application_name: 'forumkit-local-dev-auth-check',
-    });
-    const result = yield* Effect.exit(
-      Effect.acquireUseRelease(
-        Effect.succeed(client),
-        (connected) =>
-          Effect.tryPromise({
-            try: async () => {
-              await connected.connect();
-              const { rows } = await connected.query<{ current_user: string }>(
-                'SELECT current_user',
-              );
-              return rows[0]?.current_user ?? '';
+  withProbeClient(c, host, role, database, password, async (client) => {
+    const { rows } = await client.query<{ current_user: string }>('SELECT current_user');
+    return rows[0]?.current_user ?? '';
+  }).pipe(
+    Effect.map(
+      (result): AuthenticationProbe =>
+        result.ok
+          ? { accepted: true, currentUser: result.value }
+          : {
+              accepted: false,
+              ...(result.code ? { code: result.code } : {}),
+              message: result.message,
             },
-            catch: (error) => error,
-          }),
-        (connected) => Effect.promise(() => connected.end()),
-      ),
-    );
-    if (Exit.isSuccess(result)) return { accepted: true, currentUser: result.value };
-    if (Cause.hasInterruptsOnly(result.cause)) return yield* Effect.interrupt;
-    const error = Cause.squash(result.cause);
-    return { accepted: false, ...databaseError(error) };
-  });
+    ),
+  );
+
+// Runs one statement as a generated role, for checks that need the server's SQLSTATE.
+export const probeStatement = (
+  c: Credentials,
+  host: string,
+  role: string,
+  database: string,
+  password: string,
+  statement: string,
+): Effect.Effect<StatementProbe, never> =>
+  withProbeClient(c, host, role, database, password, async (client) => {
+    await client.query(statement);
+  }).pipe(
+    Effect.map(
+      (result): StatementProbe =>
+        result.ok
+          ? { ok: true }
+          : { ok: false, ...(result.code ? { code: result.code } : {}), message: result.message },
+    ),
+  );
 
 // Server-side SQLSTATE 28P01 proves a supplied wrong password was rejected. With no supplied
 // password, PostgreSQL's SCRAM challenge is proven by the driver's specific empty-password error;

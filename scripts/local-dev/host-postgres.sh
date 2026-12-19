@@ -12,9 +12,14 @@ fi
 # Canonicalize aliases and trailing slashes before applying the same socket constraints as the
 # runner. Creating only the XDG base is safe here; unsupported paths are rejected before initdb.
 mkdir -p -- "$state_home"
-state_home=$(cd -- "$state_home" && { pwd -P; printf '.'; })
+# The sentinel keeps trailing newlines in the name; it is printed only if pwd succeeds.
+state_home=$(cd -- "$state_home" && pwd -P && printf '.')
 state_home="${state_home%.}"
 state_home="${state_home%$'\n'}"
+case "$state_home" in
+  /?*) ;;
+  *) echo "Could not resolve the PostgreSQL state directory" >&2; exit 2 ;;
+esac
 base="$state_home/forumkit/postgres"
 # The socket directory is written into postgresql.conf, passed to libpq and accepted by the runner.
 # All three agree on one conservative character set and Unix socket path length, checked before

@@ -87,3 +87,85 @@ test('a failed probe keeps the driver error code instead of collapsing it to an 
   expect(result.message).not.toBe('Unknown PostgreSQL connection failure');
   expect(isAuthenticationRejection(result, 'wrong-password')).toBe(false);
 });
+
+const closedLoopbackPort = () => {
+  const listener = Bun.listen({ hostname: '127.0.0.1', port: 0, socket: { data() {} } });
+  const port = listener.port;
+  listener.stop(true);
+  return port;
+};
+const credentialsFor = (port: number) =>
+  ({
+    admin: { host: '127.0.0.1', port: String(port), user: 'local', database: 'postgres' },
+    app: { host: '127.0.0.1' },
+  }) as unknown as Credentials;
+
+test('inherited PG* settings cannot break or redirect the probe, and are restored afterwards', async () => {
+  const inherited = {
+    PGSSLNEGOTIATION: 'direct',
+    PGSSLMODE: 'require',
+    PGOPTIONS: '-c search_path=elsewhere',
+    PGREPLICATION: 'database',
+    PGCLIENT_ENCODING: 'LATIN1',
+  };
+  const previous = Object.fromEntries(Object.keys(inherited).map((key) => [key, Bun.env[key]]));
+  Object.assign(process.env, inherited);
+  try {
+    const result = await Effect.runPromise(
+      probeAuthentication(
+        credentialsFor(closedLoopbackPort()),
+        '127.0.0.1',
+        'fk_probe',
+        'fk_probe',
+        secret(),
+      ),
+    );
+    // Reaching the transport proves the constructor did not throw on PGSSLNEGOTIATION=direct.
+    expect(result).toMatchObject({ accepted: false, code: 'ECONNREFUSED' });
+    for (const [key, value] of Object.entries(inherited)) expect(process.env[key]).toBe(value);
+  } finally {
+    for (const [key, value] of Object.entries(previous))
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+  }
+});
+
+test('a server that stops answering after startup yields a bounded, inconclusive probe', async () => {
+  let closed = false;
+  const ready = new Set<unknown>();
+  const server = Bun.listen({
+    hostname: '127.0.0.1',
+    port: 0,
+    socket: {
+      data(socket) {
+        if (ready.has(socket)) return; // never answer queries
+        ready.add(socket);
+        const ok = new Uint8Array([0x52, 0, 0, 0, 8, 0, 0, 0, 0]); // AuthenticationOk
+        const readyForQuery = new Uint8Array([0x5a, 0, 0, 0, 5, 0x49]); // ReadyForQuery (idle)
+        socket.write(new Uint8Array([...ok, ...readyForQuery]));
+      },
+      close() {
+        closed = true;
+      },
+    },
+  });
+  const started = Date.now();
+  try {
+    const result = await Effect.runPromise(
+      probeAuthentication(
+        credentialsFor(server.port),
+        '127.0.0.1',
+        'fk_probe',
+        'fk_probe',
+        secret(),
+      ),
+    );
+    expect(result.accepted).toBe(false);
+    expect(isAuthenticationRejection(result, 'wrong-password')).toBe(false);
+    expect(Date.now() - started).toBeLessThan(12_000);
+    await Bun.sleep(100);
+    expect(closed).toBe(true);
+  } finally {
+    server.stop(true);
+  }
+}, 20_000);
