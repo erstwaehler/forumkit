@@ -5,6 +5,7 @@ import {
   ensureCleanupOnFailure,
   isAuthenticationRejection,
   probeAuthentication,
+  probeStatement,
 } from '../../scripts/local-dev/database';
 import { type Credentials, secret } from '../../scripts/local-dev/model';
 
@@ -160,7 +161,7 @@ test('a server that stops answering after startup yields a bounded, inconclusive
         secret(),
       ),
     );
-    expect(result.accepted).toBe(false);
+    expect(result).toMatchObject({ accepted: false, phase: 'statement' });
     expect(isAuthenticationRejection(result, 'wrong-password')).toBe(false);
     expect(Date.now() - started).toBeLessThan(12_000);
     await Bun.sleep(100);
@@ -169,3 +170,31 @@ test('a server that stops answering after startup yields a bounded, inconclusive
     server.stop(true);
   }
 }, 20_000);
+
+test('probe failures report whether they happened while connecting or in the statement', async () => {
+  const refused = await Effect.runPromise(
+    probeStatement(
+      credentialsFor(closedLoopbackPort()),
+      '127.0.0.1',
+      'fk_probe',
+      'fk_probe',
+      secret(),
+      'CREATE SCHEMA never_runs',
+    ),
+  );
+  expect(refused).toMatchObject({ ok: false, code: 'ECONNREFUSED', phase: 'connect' });
+
+  // A statement-phase 28P01 is not a password rejection; only the connect phase can prove one.
+  expect(
+    isAuthenticationRejection(
+      { accepted: false, code: '28P01', message: 'statement failure', phase: 'statement' },
+      'wrong-password',
+    ),
+  ).toBe(false);
+  expect(
+    isAuthenticationRejection(
+      { accepted: false, code: '28P01', message: 'password rejected', phase: 'connect' },
+      'wrong-password',
+    ),
+  ).toBe(true);
+});

@@ -109,6 +109,7 @@ await Effect.runPromise(
                 assert.equal(result.accepted, allowed, 'database connection isolation');
                 if (!allowed) {
                   assert.equal(result.accepted ? undefined : result.code, '42501');
+                  assert.equal(result.accepted ? undefined : result.phase, 'connect');
                   denials++;
                 }
               }
@@ -142,6 +143,12 @@ await Effect.runPromise(
                 'BEGIN; CREATE SCHEMA forbidden_runtime_schema; ROLLBACK;',
               );
               assert.equal(ddl.ok, false, 'runtime role must not create schemas');
+              // A CONNECT denial also reports 42501, so require the failure to come from the statement.
+              assert.equal(
+                ddl.ok ? undefined : ddl.phase,
+                'statement',
+                'CREATE SCHEMA must have run',
+              );
               assert.equal(
                 ddl.ok ? undefined : ddl.code,
                 '42501',
@@ -168,6 +175,7 @@ await Effect.runPromise(
                 `generated role must not connect to ${database}`,
               );
               assert.equal(denied.accepted ? undefined : denied.code, '42501');
+              assert.equal(denied.accepted ? undefined : denied.phase, 'connect');
             }
           }
       }

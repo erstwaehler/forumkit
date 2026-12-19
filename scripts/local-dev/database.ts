@@ -98,9 +98,21 @@ export const adminSql = (c: Credentials, input: string) =>
     timeout: 30_000,
   });
 
+// Where a probe failed: while connecting (including authentication and CONNECT privilege) or
+// while running its statement. The same SQLSTATE can mean different things in each phase.
+export type ProbePhase = 'connect' | 'statement';
+export type ProbeFailure = { code?: string; message: string; phase: ProbePhase };
+
 export type AuthenticationProbe =
   | { accepted: true; currentUser: string }
-  | { accepted: false; code?: string; message: string };
+  | { accepted: false; code?: string; message: string; phase?: ProbePhase };
+
+class PhaseError {
+  constructor(
+    readonly phase: ProbePhase,
+    readonly error: unknown,
+  ) {}
+}
 
 const databaseError = (error: unknown) => {
   if (error instanceof Error) {
@@ -145,7 +157,7 @@ const closeProbeClient = (client: Client) =>
       ).connection?.stream?.destroy();
   });
 
-export type StatementProbe = { ok: true } | { ok: false; code?: string; message: string };
+export type StatementProbe = { ok: true } | ({ ok: false } & ProbeFailure);
 
 // Connects as a generated role over the PostgreSQL protocol so failures keep their SQLSTATE, and
 // runs one simple-protocol query. An explicit password callback prevents ambient PGPASSWORD from
@@ -159,7 +171,7 @@ const withProbeClient = <A>(
   database: string,
   password: string | undefined,
   use: (client: Client) => Promise<A>,
-): Effect.Effect<{ ok: true; value: A } | { ok: false; code?: string; message: string }, never> =>
+): Effect.Effect<{ ok: true; value: A } | ({ ok: false } & ProbeFailure), never> =>
   Effect.gen(function* () {
     const result = yield* Effect.exit(
       Effect.acquireUseRelease(
@@ -179,22 +191,34 @@ const withProbeClient = <A>(
                   application_name: 'forumkit-local-dev-auth-check',
                 }),
             ),
-          catch: (error) => error,
+          catch: (error) => new PhaseError('connect', error),
         }),
         (connected) =>
           Effect.tryPromise({
             try: async () => {
-              await connected.connect();
-              return use(connected);
+              try {
+                await connected.connect();
+              } catch (error) {
+                throw new PhaseError('connect', error);
+              }
+              try {
+                return await use(connected);
+              } catch (error) {
+                throw new PhaseError('statement', error);
+              }
             },
-            catch: (error) => error,
+            catch: (error) =>
+              error instanceof PhaseError ? error : new PhaseError('connect', error),
           }),
         closeProbeClient,
       ),
     );
     if (Exit.isSuccess(result)) return { ok: true as const, value: result.value };
     if (Cause.hasInterruptsOnly(result.cause)) return yield* Effect.interrupt;
-    return { ok: false as const, ...databaseError(Cause.squash(result.cause)) };
+    const failure = Cause.squash(result.cause);
+    const phase = failure instanceof PhaseError ? failure.phase : 'connect';
+    const error = failure instanceof PhaseError ? failure.error : failure;
+    return { ok: false as const, ...databaseError(error), phase };
   });
 
 export const probeAuthentication = (
@@ -216,6 +240,7 @@ export const probeAuthentication = (
               accepted: false,
               ...(result.code ? { code: result.code } : {}),
               message: result.message,
+              phase: result.phase,
             },
     ),
   );
@@ -236,7 +261,12 @@ export const probeStatement = (
       (result): StatementProbe =>
         result.ok
           ? { ok: true }
-          : { ok: false, ...(result.code ? { code: result.code } : {}), message: result.message },
+          : {
+              ok: false,
+              ...(result.code ? { code: result.code } : {}),
+              message: result.message,
+              phase: result.phase,
+            },
     ),
   );
 
@@ -248,6 +278,7 @@ export const isAuthenticationRejection = (
   password: string | undefined,
 ) =>
   !result.accepted &&
+  result.phase !== 'statement' &&
   (password === undefined
     ? result.message ===
       'SASL: SCRAM-SERVER-FIRST-MESSAGE: client password must be a non-empty string'

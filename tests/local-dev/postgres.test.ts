@@ -10,6 +10,7 @@ import {
   isAuthenticationRejection,
   managedClusterGuardSql,
   probeAuthentication,
+  probeStatement,
   verifyAuthentication,
   verifyManagedClusterIdentity,
 } from '../../scripts/local-dev/database';
@@ -184,6 +185,21 @@ test.skipIf(!available)(
           const denied = await login(c, service, kind, c.passwords[`${service}_${kind}`], database);
           if (denied.accepted) throw new Error(`Unexpected connection to ${database}`);
           expect(denied.code).toBe('42501');
+          expect(denied.phase).toBe('connect');
+        }
+        if (kind === 'app') {
+          // The same SQLSTATE from the statement phase proves CREATE SCHEMA ran and was denied.
+          const ddl = await Effect.runPromise(
+            probeStatement(
+              c,
+              c.app.host,
+              role,
+              databaseName(c, service),
+              c.passwords[`${service}_${kind}`],
+              'BEGIN; CREATE SCHEMA forbidden_runtime_schema; ROLLBACK;',
+            ),
+          );
+          expect(ddl).toMatchObject({ ok: false, code: '42501', phase: 'statement' });
         }
         expect(
           cluster
