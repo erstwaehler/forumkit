@@ -1,0 +1,16 @@
+{
+  "$schema": "https://biomejs.dev/schemas/2.6.9/schema.json",
+  "root": false,
+  "extends": "//",
+  "files": {
+    "includes": [
+      "**",
+      "!!**/dist",
+      "!!**/node_modules",
+      "!!src/routeTree.gen.ts",
+      "!!.local",
+      "!!test-results",
+      "!!playwright-report"
+    ]
+  }
+}
