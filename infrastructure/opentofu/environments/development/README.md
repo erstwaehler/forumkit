@@ -1,7 +1,11 @@
 # Development account environment
 
-Status: proposed target in `eu-central-1`. Development has its own AWS account, role, state backend, KMS keys, VPC, synthetic data, and cost alarms. No provider, state backend, credentials, or resource exists in this repository yet.
+Status: roots implemented and validated offline in `eu-central-1`; not
+bootstrapped or applied. Development has its own AWS account, state backend,
+roles, KMS keys, VPC (`10.20.0.0/16`), synthetic data, and approvals.
 
-The environment uses the shared modules and supports `dead`, `slim`, and `live`. Development may use Spot for interruption-tolerant application capacity. `live` remains time-bounded, multi-AZ, and capped. `dead` removes running EC2 and ingress while retaining persistent data, keys, queues, artifacts, backups, and state. No production data is copied into Development.
+- `settings.tf` (identical in all four roots): `slim` may use Spot (`t4g.medium`/`t4g.large`); `live` uses a 2-4 `m7g.large` On-Demand baseline with one time-bounded NAT gateway; Aurora 0-4 ACU, warm minimum 0.5 ACU in `live`; logs kept 7 days.
+- `deployment.json`: image digests and secret ARNs (references only; empty until images and secrets exist).
+- Approvals: each plan digest via `--approve` or interactive confirmation. No production data is ever copied here.
 
-See the [FK-003 environment and mode contract](../../../../docs/architecture/fk-003.md) and [AWS target](../../../../docs/architecture/aws-target.md).
+See the [OpenTofu README](../../README.md).
