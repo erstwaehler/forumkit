@@ -15,6 +15,7 @@ import {
   registryDirectory,
   setupFile,
   type Target,
+  xdgCacheHome,
 } from './model';
 import { command, directory, json, save, task } from './runtime';
 
@@ -27,15 +28,32 @@ export type Setup = {
 };
 
 /** Every checkout of this repository. Local state must be outside all of them. */
+export const parseWorktreePaths = (output: string) =>
+  output
+    .split('\0')
+    .filter((field) => field.startsWith('worktree '))
+    .map((field) => field.slice('worktree '.length));
+
+export const ensureCacheTree = (root: string, worktrees: string[]) =>
+  Effect.gen(function* () {
+    const cacheRoot = xdgCacheHome();
+    const cacheForumkit = join(cacheRoot, 'forumkit');
+    const cacheInstances = join(cacheForumkit, 'instances');
+    const target = cacheDirectory(root);
+    for (const location of [cacheForumkit, cacheInstances, target])
+      yield* Effect.try(() => assertOutsideWorktrees(location, worktrees));
+    for (const folder of [cacheForumkit, cacheInstances, target]) yield* directory(folder);
+  });
+
 export const worktreeRoots = (root: string) =>
-  command(['git', 'worktree', 'list', '--porcelain'], { cwd: root, env: baseEnvironment() }).pipe(
+  command(['git', 'worktree', 'list', '--porcelain', '-z'], {
+    cwd: root,
+    env: baseEnvironment(),
+  }).pipe(
     Effect.flatMap((output) =>
       task(() =>
         Promise.all(
-          output
-            .split('\n')
-            .filter((line) => line.startsWith('worktree '))
-            .map((line) => realpath(line.slice('worktree '.length)).catch(() => undefined)),
+          parseWorktreePaths(output).map((path) => realpath(path).catch(() => undefined)),
         ),
       ),
     ),
@@ -45,11 +63,12 @@ export const worktreeRoots = (root: string) =>
 export const ensureStateTree = (t: Target) =>
   Effect.gen(function* () {
     const worktrees = yield* worktreeRoots(t.root);
-    for (const location of [forumkitStateRoot(), cacheDirectory(t.root)])
+    for (const location of [forumkitStateRoot()])
       yield* Effect.try(() => assertOutsideWorktrees(location, [...worktrees, t.root]));
     for (const folder of [
       forumkitStateRoot(),
       join(forumkitStateRoot(), 'instances'),
+      join(forumkitStateRoot(), 'locks'),
       t.state,
       join(t.state, 'objects/core'),
       join(t.state, 'objects/solver'),
@@ -57,9 +76,9 @@ export const ensureStateTree = (t: Target) =>
       join(t.state, 'logs'),
       join(t.state, 'processes'),
       registryDirectory(),
-      cacheDirectory(t.root),
     ])
       yield* directory(folder);
+    yield* ensureCacheTree(t.root, [...worktrees, t.root]);
   });
 
 export const readSetup = (t: Target) =>
@@ -82,6 +101,16 @@ export const markSetup = (t: Target, phase: Setup['phase']) =>
     phase,
     updatedAt: new Date().toISOString(),
   } satisfies Setup);
+export const beginSetup = (t: Target, credentials: Credentials) =>
+  Effect.gen(function* () {
+    yield* markSetup(t, 'incomplete');
+    yield* save(credentialsFile(t), credentials);
+  });
+export const completeSetup = (t: Target, registryFile: string, entry: unknown) =>
+  Effect.gen(function* () {
+    yield* save(registryFile, entry);
+    yield* markSetup(t, 'complete');
+  });
 /** Credentials alone never authorize a start; only a completed setup does. */
 export const requireSetup = (t: Target) =>
   readSetup(t).pipe(
@@ -144,16 +173,19 @@ export const migrateLegacyState = (t: Target) =>
         },
         catch: reject,
       });
-      yield* save(credentialsFile(t), {
+      const current: Credentials = {
         ...old,
         version: 2,
         app: { host: appHost(old.admin.host.startsWith('/') ? '127.0.0.1' : old.admin.host) },
-      });
+      };
       yield* markSetup(t, 'incomplete');
+      yield* save(credentialsFile(t), current);
       outcome = 'migrated';
     }
-    for (const name of ['credentials.json', 'instance.json'])
-      yield* task(() => rm(join(legacy, name), { force: true }));
     yield* task(() => rm(join(legacy, 'processes'), { recursive: true, force: true }));
+    yield* task(() => rm(join(legacy, 'instance.json'), { force: true }));
+    // Keep the migration trigger until every other legacy record has been removed. If cleanup
+    // fails, the next setup can retry without overwriting the current credentials.
+    yield* task(() => rm(legacyCredentials, { force: true }));
     return outcome;
   });

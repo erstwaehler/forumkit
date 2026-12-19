@@ -18,12 +18,12 @@ boundary. Missing tools fail with an actionable error. It installs no system
 packages, never uses sudo, and has no Docker dependency.
 
 Install prerequisites explicitly using your distribution's package manager or
-user-local tools. On NixOS, provision PostgreSQL 17 with `services.postgresql`,
-loopback-only `settings.listen_addresses`, SCRAM host authentication and peer
-local authentication. Add Bun, Rust, protoc, Just, util-linux and cargo-watch to
-your development shell, pinning the nixpkgs revision in your own flake lock.
-Prex 0.1.0 and Mailpit 1.27.10 are separately pinned upstream binaries. No flake or
-system configuration is changed by this task.
+user-local tools. On NixOS, put PostgreSQL 17 client/server binaries, Bun, Rust,
+protoc, Just, util-linux and cargo-watch in your development shell, pinning the
+nixpkgs revision in your own flake lock. Use the runner's user-owned cluster
+helper below; a system `services.postgresql` cluster is not a supported target.
+Prex 0.1.0 and Mailpit 1.27.10 are separately pinned upstream binaries. No flake
+or system configuration is changed by this task.
 
 On ordinary Linux, a user-owned PostgreSQL installation also works. The tested
 source build is PostgreSQL 17.7 from
@@ -35,7 +35,7 @@ its adjacent `.sha256` file. Configure with a user-owned `--prefix`,
 Download Mailpit 1.27.10 from its tagged upstream release when testing email.
 These are prerequisite instructions, not commands run implicitly by setup.
 
-For an explicit, user-owned shared host cluster:
+Initialize the dedicated, user-owned host cluster once:
 
 ```sh
 scripts/local-dev/host-postgres.sh init
@@ -49,30 +49,33 @@ The host helper uses `$XDG_STATE_HOME/forumkit/postgres`, defaulting to
 `~/.local/state/forumkit/postgres`, port 55432, a mode-0700 socket directory,
 peer socket authentication for the current Unix user, and SCRAM TCP passwords.
 It never stops PostgreSQL. Do not initialize a second cluster for each worktree.
-For an existing local server, explicitly set `FK_LOCAL_PGHOST`,
-`FK_LOCAL_PGPORT`, `FK_LOCAL_PGUSER`, and, if required, `FK_LOCAL_PGPASSWORD`
-before the first setup. `FK_LOCAL_PGHOST` is exactly one absolute socket directory
-(letters, digits and `. _ + - /`, at most 92 characters, no trailing slash) or
-exactly `127.0.0.1` or `::1`. Comma-separated host lists, remote names,
-`localhost`, URL fragments, quotes and spaces are rejected. Inherited `PG*`
-variables, `~/.pgpass` and the service file are ignored: the runner builds the
-environment for every `psql` call itself. The server must report loopback-only
-listen addresses. Admin connection details are saved in the owner-only state
-tree. They are local development credentials, never cloud credentials. Use a
-host where the admin may create roles/databases, and do not point this tool at
-production data.
+Setup refuses any PostgreSQL cluster that is not this runner-managed instance,
+before it creates or changes databases and roles. This avoids changing the
+authentication or access policy of a system or otherwise shared PostgreSQL
+installation. `FK_LOCAL_PGHOST`, `FK_LOCAL_PGPORT`, `FK_LOCAL_PGUSER` and, if
+needed, `FK_LOCAL_PGPASSWORD` can select an administrator connection to the
+managed cluster, but the runner verifies its data directory, config, HBA file,
+socket directory, port and superuser before acting. Inherited `PG*` variables,
+`~/.pgpass` and the service file are ignored: the runner builds the environment
+for every `psql` call itself. Admin connection details are saved in the
+owner-only state tree. They are local development credentials, never cloud
+credentials. Never point this tool at production data.
 
 The admin connection and the application listener are separate settings. Generated
 roles always connect over loopback TCP at the admin port, to `127.0.0.1` by
-default. A socket-admin setup against a server that serves only `::1` sets
-`FK_LOCAL_APP_PGHOST=::1`. Setup refuses the host before any DDL if the server's
-`listen_addresses` does not cover that address.
+default. The managed cluster may listen on either or both loopback addresses;
+setup checks SCRAM rules and probes correct, wrong and missing passwords on
+every configured listener. Wildcard or non-loopback listeners are refused.
 
-Setup installs locked Bun dependencies, creates/reconciles the four restricted
-roles and two databases, revokes PUBLIC database/schema rights, verifies password
-enforcement, then runs Core and Better Auth migrations separately. It is repeatable
-and retains credentials. Stop the worktree before rerunning migrations. Startup
-never runs migrations.
+Setup installs locked Bun dependencies, disables this worktree's generated roles,
+creates/reconciles them as `NOLOGIN`, creates the two databases, revokes PUBLIC
+database/schema rights, verifies isolation, then enables and probes the generated
+roles before running Core and Better Auth migrations separately. A failure during
+provisioning leaves those roles disabled. Setup and the `dev` command reject
+unmanaged databases in the dedicated cluster; generated roles cannot connect to
+`postgres`, `template1` or another worktree's databases. Setup is repeatable and
+retains credentials. Stop the worktree before rerunning migrations. Startup never
+runs migrations.
 
 Role passwords are never sent to PostgreSQL. Each role is provisioned with a
 SCRAM-SHA-256 verifier computed by the runner (PBKDF2-HMAC-SHA-256, RFC 5802/7677;
@@ -83,13 +86,13 @@ Where it is not, the verifier may be logged. A verifier cannot log in, but it al
 offline guessing, so treat server logs as sensitive. Verifiers are redacted from
 runner diagnostics.
 
-Setup then connects as each generated role over the application listener and
-requires three outcomes: the right password works, a wrong password is rejected by
-the server, and a missing password is rejected by the server. This tests the
-effective `pg_hba.conf` policy of the managed cluster and of any existing server,
-so a `trust` rule (or anything else that lets a wrong password connect) fails setup
-with a message that names the cause and the roles are set to `NOLOGIN` until a
-corrected setup succeeds. The runner never edits a server's authentication rules.
+Setup reads `pg_hba_file_rules` before provisioning and requires valid SCRAM rules
+for every configured loopback listener. It then connects as each generated role
+and requires three outcomes: the right password works, a wrong password is rejected
+with PostgreSQL SQLSTATE `28P01`, and a missing password is rejected with the same
+server result. If the policy cannot be proven, generated roles are set to `NOLOGIN`;
+if containment fails, setup reports that they may still accept logins and need
+manual administrative action. The runner never edits the managed cluster's HBA file.
 
 ### Local state and credentials
 
@@ -101,14 +104,17 @@ host PostgreSQL helper uses. Layout:
 | --- | --- |
 | `instances/<id>/credentials.json` | Admin settings, generated role passwords, Better Auth secret. Mode 0600. |
 | `instances/<id>/setup.json` | Setup completion marker, separate from credentials. |
-| `instances/<id>/{instance.json,processes,logs,objects,jobs,target,operation.lock}` | Runtime state, build output and the per-worktree lock. |
+| `instances/<id>/{instance.json,processes,logs,objects,jobs,target}` | Runtime state and build output. |
+| `locks/<id>.lock` | Stable per-worktree lock, outside the directory removed by `clean`. |
 | `registry/<id>.json` | Canonical worktree root for `list` and `down-all`. |
 | `postgres/` | Optional managed cluster from `host-postgres.sh`. |
 
 The Vite cache is rebuildable and lives in `$XDG_CACHE_HOME/forumkit` instead, so
-Vite can serve it while the state tree stays unservable. Directories are created
-mode 0700 through no-follow handles and rejected if they are symlinks or owned by
-someone else. State files are written atomically (exclusive temporary file, fsync,
+Vite can serve it while the state tree stays unservable. Generated state and cache
+directories are created mode 0700 through no-follow handles and rejected if they
+are symlinks or owned by someone else. The runner checks the generated
+`forumkit/instances` cache ancestors before it creates the cache leaf. State files
+are written atomically (exclusive temporary file, fsync,
 rename) and are read only if they are private regular files owned by the current
 user. Setup refuses a state root that is inside, or contains, any worktree of this
 repository. The Vite configuration additionally denies `credentials.json`,
@@ -242,6 +248,8 @@ opens any SMTP connection. So a different local listener on the sink port never
 receives a nonsynthetic recipient, whatever the sink itself would accept. Mailer
 accepts either the existing Compose `mailpit:1025` sink or the explicit native
 Mailpit adapter at loopback. Nothing enables SES or public SMTP.
+The Mailer binary defaults its gRPC listener to `127.0.0.1`; Compose sets its
+container-only bind explicitly.
 Loopback ports are leased per worktree by Prex; Mailer does not authenticate that
 the listener on its configured port is Mailpit, so another local process that
 holds the leased port could capture the synthetic message and recipient. This is
@@ -346,7 +354,7 @@ server were used. Nothing was pushed, merged or deployed.
 Automated, from the repository root (PostgreSQL, Mailpit and cargo-watch on `PATH`):
 
 ```sh
-bun test tests/local-dev   # 41 tests, 9 files; live PostgreSQL tests skip without initdb/pg_ctl/psql
+bun test --timeout 30000 tests/local-dev   # 50 tests, 9 files; live PostgreSQL tests skip without initdb/pg_ctl/psql
 just check
 just test
 cargo audit && bun audit --audit-level=high
@@ -356,11 +364,11 @@ cargo audit && bun audit --audit-level=high
 | --- | --- |
 | Credential exposure | A real Vite dev server returns a synthetic credential canary under the previous configuration (positive control, HTTP 200) and never under the current one, across 40+ `/@fs`, raw, encoded, traversal and symlink routes (`vite-access.test.ts`). |
 | Host validation | Comma lists, remote and ambiguous hosts, quotes, spaces, traversal and over-long socket paths are rejected; `127.0.0.1`, `::1` and one absolute socket path are accepted (`isolation.test.ts`). |
-| Password enforcement and logging | Against throwaway clusters: SCRAM provisioning authenticates, wrong and missing passwords are rejected, a `trust` cluster fails setup and leaves the roles `NOLOGIN`, IPv6 loopback works, a listener the server does not serve and a wildcard listener are rejected before DDL, and a server log taken with `log_statement = all` holds no password, verifier or auth secret (`postgres.test.ts`). |
-| Setup and state | XDG rules, symlink/permission rejection, atomic writes, setup marker separate from credentials, and legacy credential migration or rejection (`state.test.ts`). |
+| Password enforcement and logging | Live throwaway-cluster tests cover SCRAM provisioning, wrong/missing passwords, trust HBA refusal, every loopback listener, managed-cluster identity, generated-role containment, unmanaged databases, active sessions, and secret-free server statement logs (`postgres.test.ts`). These 8 tests skip when `initdb`, `pg_ctl` or `psql` is unavailable. |
+| Setup and state | XDG symlink resolution, host-helper path parity, NUL-delimited worktree parsing, cache symlink boundaries, atomic private writes, incomplete setup ordering, retryable legacy cleanup and credential migration/rejection (`state.test.ts`). |
 | Process lifecycle | A SIGTERM-ignoring child and its group are killed and reaped before the timeout returns, timeout races and interruption leave nothing running, and a normal exit does not touch a worker it started (`runtime.test.ts`). |
 | Startup recovery | A metadata write failure stops exactly the verified session and keeps the original error, including when cleanup itself fails (`startup.test.ts`). |
-| Peers | `list` and `down-all` never execute a peer worktree's files (`peer.test.ts`), a busy lock is skipped and preserved while the others are stopped, an unowned look-alike session is a conflict and is never stopped, and invalid registry entries are skipped. |
+| Peers | `list` and `down-all` never execute a peer worktree's files (`peer.test.ts`), stable busy locks remain held, multiple owned sessions fail closed, an unowned look-alike is never stopped, and invalid registry entries are skipped. Subprocess tests allow 30 seconds under loaded local/container builds. |
 | Objects | Exclusive create, no overwrite, 24-way concurrent create has one winner, failed partial write removes only its own temporary file (`objects.test.ts`). |
 | Mailer | A permissive local SMTP listener receives zero connections for nonsynthetic recipients and header-injection subjects, and one connection for a synthetic recipient (`cargo test -p forumkit-mailer`). |
 

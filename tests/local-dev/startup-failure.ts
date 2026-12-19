@@ -3,7 +3,7 @@
 // replaces instance.json with a directory, so the controller's real atomic write after the
 // session exists fails. The controller must stop exactly its own session and leave nothing running.
 import assert from 'node:assert/strict';
-import { mkdir, readdir, readFile, rm } from 'node:fs/promises';
+import { mkdir, readdir, readFile, readlink, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { Effect } from 'effect';
 import { instanceId, metadataFile, stateDirectory, targetFor } from '../../scripts/local-dev/model';
@@ -27,9 +27,10 @@ const livingFromState = async () => {
   const found: number[] = [];
   for (const entry of (await readdir('/proc')).filter((e) => /^\d+$/.test(e))) {
     const cmd = await readFile(`/proc/${entry}/cmdline`, 'utf8').catch(() => '');
+    const cwd = await readlink(`/proc/${entry}/cwd`).catch(() => undefined);
     if (
       cmd.includes(binaries) ||
-      (cmd.includes('scripts/local-dev/graph.ts') && cmd.includes('solver'))
+      (cwd === root && cmd.includes('scripts/local-dev/graph.ts') && cmd.includes('solver'))
     )
       found.push(Number(entry));
   }
@@ -39,20 +40,33 @@ const livingFromState = async () => {
 const before = await prexSessions();
 assert.ok(!before.some((s) => s.name.startsWith(`forumkit-${id}-`)), 'stop this worktree first');
 const peers = before.map((s) => s.id);
+const previous = await Effect.runPromise(
+  json<{ token: string; phase: string }>(metadataFile(target)),
+).catch(() => undefined);
 const child = run('dev', 'solver');
 const metadata = metadataFile(target);
 let injected = false;
+let started = false;
 // The window opens after the Rust build, so wait until the controller exits or the limit passes.
 const deadline = Date.now() + 30 * 60_000;
 while (!injected && child.exitCode === null && Date.now() < deadline) {
-  const meta = await Effect.runPromise(json<{ phase: string }>(metadata)).catch(() => undefined);
-  if (meta?.phase === 'starting') {
-    await rm(metadata, { force: true });
-    await mkdir(metadata);
-    injected = true;
-  } else await Bun.sleep(10);
+  const meta = await Effect.runPromise(json<{ phase: string; token: string }>(metadata)).catch(
+    () => undefined,
+  );
+  if (meta?.phase === 'starting' && meta.token !== previous?.token) {
+    const current = await prexSessions();
+    started = current.some((session) => session.name.startsWith(`forumkit-${id}-`));
+    if (started) {
+      await rm(metadata, { force: true });
+      await mkdir(metadata);
+      injected = true;
+      break;
+    }
+  }
+  await Bun.sleep(10);
 }
 assert.ok(injected, 'startup metadata window was not observed');
+assert.ok(started, 'the current invocation must start a real Prex session before injection');
 const exitCode = await child.exited;
 const stderr = await new Response(child.stderr).text();
 await rm(metadata, { recursive: true, force: true });

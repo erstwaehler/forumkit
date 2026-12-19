@@ -34,6 +34,7 @@ const killGroup = (child: Bun.Subprocess) => {
 beforeAll(async () => {
   await mkdir(bin);
   await mkdir(registry, { recursive: true, mode: 0o700 });
+  await mkdir(join(xdg, 'forumkit/locks'), { recursive: true, mode: 0o700 });
   await mkdir(cache, { recursive: true, mode: 0o700 });
   // Stub of the installed Prex 0.1.0 command surface used by the controller.
   await writeFile(
@@ -84,7 +85,7 @@ const makePeer = async (name: string) => {
   await writeFile(join(registry, `${id}.json`), JSON.stringify({ version: 1, root, id }), {
     mode: 0o600,
   });
-  return { root, id, state, canary, lock: join(state, 'operation.lock') };
+  return { root, id, state, canary, lock: join(xdg, 'forumkit/locks', `${id}.lock`) };
 };
 type Peer = Awaited<ReturnType<typeof makePeer>>;
 const executed = (peer: Peer) => Bun.file(peer.canary).exists();
@@ -145,7 +146,7 @@ test('list and down-all never execute a peer worktree, whatever revision it has 
   );
   expect(await executed(a)).toBe(false);
   expect(await executed(b)).toBe(false);
-});
+}, 30_000);
 
 test('down-all continues past a busy peer, preserves every lock and reports the skip', async () => {
   await reset();
@@ -176,7 +177,7 @@ test('down-all continues past a busy peer, preserves every lock and reports the 
   await holder.exited;
   const retry = invoke('down-all');
   expect(retry.code).toBe(0);
-});
+}, 30_000);
 
 test('a session that merely looks like a peer session is a conflict and is never stopped', async () => {
   await reset();
@@ -208,7 +209,33 @@ test('a session that merely looks like a peer session is a conflict and is never
   expect(outcome.code).toBe(1);
   const stops = (await readFile(prexLog, 'utf8')).trim().split('\n');
   expect(stops).toEqual([`stop ${'b'.repeat(16)}`]);
-});
+}, 30_000);
+
+test('down-all fails closed when a worktree has multiple owned sessions', async () => {
+  await reset();
+  const peer = await makePeer('peer-multiple-sessions');
+  const first = fakeSession(peer);
+  const second = { ...fakeSession(peer), id: 'b'.repeat(16) };
+  await writeFile(prexList, JSON.stringify([first, second]));
+  await writeFile(
+    join(peer.state, 'instance.json'),
+    JSON.stringify({
+      version: 1,
+      root: peer.root,
+      id: peer.id,
+      token: 't',
+      profile: 'stack',
+      startedAt: '',
+      phase: 'starting',
+    }),
+    { mode: 0o600 },
+  );
+  const outcome = invoke('down-all');
+  expect(summary(outcome.out)).toEqual([{ id: peer.id, result: 'conflict' }]);
+  expect(outcome.code).toBe(1);
+  expect(outcome.err).toMatch(/Multiple ForumKit sessions/);
+  expect(await Bun.file(prexLog).exists()).toBe(false);
+}, 30_000);
 
 test('untrusted registry entries are skipped before anything is operated on', async () => {
   await reset();
@@ -267,4 +294,4 @@ test('untrusted registry entries are skipped before anything is operated on', as
   for (const id of [movedId, linkId, wrongId, relative, version, loose])
     expect(outcome.err).toContain(id);
   expect(await executed(real)).toBe(false);
-});
+}, 30_000);

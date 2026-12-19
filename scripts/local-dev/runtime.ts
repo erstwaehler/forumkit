@@ -116,9 +116,9 @@ const signalChild = (child: Bun.Subprocess, signal: 'SIGTERM' | 'SIGKILL', group
 };
 const until = (done: () => boolean, milliseconds: number) =>
   Effect.gen(function* () {
-    const deadline = Date.now() + milliseconds;
+    const deadline = performance.now() + milliseconds;
     while (!done()) {
-      if (Date.now() >= deadline) return false;
+      if (performance.now() >= deadline) return false;
       yield* Effect.sleep(20);
     }
     return true;

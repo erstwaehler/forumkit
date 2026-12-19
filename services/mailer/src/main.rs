@@ -1,4 +1,4 @@
-use std::{env, io};
+use std::{env, io, net::SocketAddr};
 
 use forumkit_proto::mailer::v1::{
     GetServiceInfoRequest, GetServiceInfoResponse, SubmitEmailRequest, SubmitEmailResponse,
@@ -14,6 +14,10 @@ use tracing::info;
 #[tonic::async_trait]
 trait EmailTransport: Send + Sync {
     async fn deliver(&self, job: &SubmitEmailRequest) -> Result<String, Status>;
+}
+
+fn mailer_bind(value: Option<&str>) -> Result<SocketAddr, std::net::AddrParseError> {
+    value.unwrap_or("127.0.0.1:50053").parse()
 }
 
 struct MailpitTransport {
@@ -156,8 +160,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     }
     forumkit_telemetry::init("forumkit-mailer")?;
     let transport = MailpitTransport::from_environment()?;
-    let address = env::var("MAILER_GRPC_BIND").unwrap_or_else(|_| "0.0.0.0:50053".to_owned());
-    let address = address.parse()?;
+    let bind = env::var("MAILER_GRPC_BIND").ok();
+    let address = mailer_bind(bind.as_deref())?;
     let service = MailerServiceServer::new(MailerServiceImpl {
         environment,
         transport,
@@ -217,7 +221,18 @@ mod tests {
 
     use forumkit_proto::mailer::v1::SubmitEmailRequest;
 
-    use super::{EmailTransport, MailpitTransport, allowed_mailpit_sink, synthetic_recipient};
+    use super::{
+        EmailTransport, MailpitTransport, allowed_mailpit_sink, mailer_bind, synthetic_recipient,
+    };
+
+    #[test]
+    fn default_grpc_bind_is_loopback() {
+        assert_eq!(mailer_bind(None).unwrap().to_string(), "127.0.0.1:50053");
+        assert_eq!(
+            mailer_bind(Some("0.0.0.0:50053")).unwrap().ip().to_string(),
+            "0.0.0.0"
+        );
+    }
 
     /// A deliberately permissive local SMTP listener that accepts every command. It stands in
     /// for any unrelated process that happens to own the configured sink port.

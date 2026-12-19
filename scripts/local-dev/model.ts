@@ -1,6 +1,6 @@
 import { createHash, randomBytes } from 'node:crypto';
-import { realpathSync } from 'node:fs';
-import { isAbsolute, join, normalize, sep } from 'node:path';
+import { lstatSync, realpathSync } from 'node:fs';
+import { basename, dirname, isAbsolute, join, normalize, sep } from 'node:path';
 
 export const instanceId = (root: string) =>
   createHash('sha256').update(realpathSync(root)).digest('hex').slice(0, 24);
@@ -20,12 +20,32 @@ function xdgBase(variable: 'XDG_STATE_HOME' | 'XDG_CACHE_HOME', fallback: string
     base = configured;
   }
   if (!isAbsolute(base)) throw new Error(`${variable} must be an absolute path`);
-  const clean = normalize(base);
-  try {
-    // Canonical when it exists. Directory creation later re-verifies every component we own.
-    return realpathSync(clean);
-  } catch {
-    return clean;
+  return canonicalizeMissingPath(base, variable);
+}
+/** Resolve existing symlink ancestors while allowing the final XDG components to be created later. */
+function canonicalizeMissingPath(path: string, variable: string) {
+  let current = normalize(path);
+  const missing: string[] = [];
+  while (true) {
+    try {
+      return join(realpathSync(current), ...missing);
+    } catch (error) {
+      let existing: ReturnType<typeof lstatSync> | undefined;
+      try {
+        existing = lstatSync(current);
+      } catch (statError) {
+        if ((statError as NodeJS.ErrnoException).code !== 'ENOENT') throw statError;
+      }
+      if (existing) {
+        if (existing.isSymbolicLink())
+          throw new Error(`${variable} contains an unresolvable symbolic link`);
+        throw error;
+      }
+      const parent = dirname(current);
+      if (parent === current) throw error;
+      missing.unshift(basename(current));
+      current = parent;
+    }
   }
 }
 export const xdgStateHome = () => xdgBase('XDG_STATE_HOME', '.local/state');
@@ -51,7 +71,7 @@ export const targetFor = (root: string): Target => ({
 export const credentialsFile = (t: Target) => join(t.state, 'credentials.json');
 export const setupFile = (t: Target) => join(t.state, 'setup.json');
 export const metadataFile = (t: Target) => join(t.state, 'instance.json');
-export const lockFile = (t: Target) => join(t.state, 'operation.lock');
+export const lockFile = (t: Target) => join(forumkitStateRoot(), 'locks', `${t.id}.lock`);
 
 const within = (parent: string, child: string) =>
   child === parent || child.startsWith(parent + sep);

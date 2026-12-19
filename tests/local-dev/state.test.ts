@@ -18,6 +18,7 @@ import {
   cacheDirectory,
   credentialsFile,
   legacyStateDirectory,
+  localHost,
   registryDirectory,
   setupFile,
   stateDirectory,
@@ -26,8 +27,12 @@ import {
 } from '../../scripts/local-dev/model';
 import { directory, json, save } from '../../scripts/local-dev/runtime';
 import {
+  beginSetup,
+  completeSetup,
+  ensureCacheTree,
   markSetup,
   migrateLegacyState,
+  parseWorktreePaths,
   readSetup,
   requireSetup,
 } from '../../scripts/local-dev/state';
@@ -79,6 +84,28 @@ test('an empty XDG_STATE_HOME is unset and a relative one is rejected', () => {
   expect(() => xdgStateHome()).toThrow();
 });
 
+test('host helper and runner reject the same resolved socket path before initdb', async () => {
+  const target = join(scratch, `case-${case_}/state with space`);
+  const alias = join(scratch, `case-${case_}/state-alias`);
+  await mkdir(target, { recursive: true });
+  await symlink(target, alias);
+  Bun.env['XDG_STATE_HOME'] = `${alias}/`;
+  expect(xdgStateHome()).toBe(await realpath(target));
+  expect(() => localHost(join(xdgStateHome(), 'forumkit/postgres/socket'))).toThrow();
+  const helper = Bun.spawnSync(
+    [join(import.meta.dir, '../../scripts/local-dev/host-postgres.sh'), 'init'],
+    {
+      cwd: join(import.meta.dir, '../..'),
+      env: { ...Bun.env, XDG_STATE_HOME: `${alias}/` },
+      stdout: 'pipe',
+      stderr: 'pipe',
+    },
+  );
+  expect(helper.exitCode).toBe(2);
+  expect(helper.stderr.toString()).toContain('Unsupported PostgreSQL socket path');
+  expect(await Bun.file(join(target, 'forumkit/postgres/data')).exists()).toBe(false);
+});
+
 test('state lives under XDG state, never in the worktree, and per-worktree keys differ', async () => {
   const other = join(scratch, `case-${case_}/other`);
   await mkdir(other);
@@ -98,6 +125,23 @@ test('state inside, or containing, any worktree is rejected', () => {
   expect(() => assertOutsideWorktrees('/work', roots)).toThrow();
   expect(() => assertOutsideWorktrees('/home/user/.local/state/forumkit', roots)).not.toThrow();
   expect(() => assertOutsideWorktrees('/work/ab', roots)).not.toThrow();
+});
+
+test('worktree path parsing preserves embedded newlines from NUL-delimited Git output', () => {
+  expect(
+    parseWorktreePaths('worktree /tmp/ordinary\0HEAD abc\0\0worktree /tmp/with\nnewline\0'),
+  ).toEqual(['/tmp/ordinary', '/tmp/with\nnewline']);
+});
+
+test('cache symlink ancestors cannot create state inside another checkout', async () => {
+  const peer = join(scratch, `case-${case_}/peer`);
+  const cacheHome = join(scratch, `case-${case_}/outside-cache`);
+  await mkdir(peer);
+  await mkdir(cacheHome);
+  await symlink(peer, join(cacheHome, 'forumkit'));
+  Bun.env['XDG_CACHE_HOME'] = cacheHome;
+  await expect(run(ensureCacheTree(worktree, [worktree, peer]))).rejects.toThrow();
+  expect(await Bun.file(join(peer, 'instances')).exists()).toBe(false);
 });
 
 test('private directories reject symlinks and tighten permissions', async () => {
@@ -163,6 +207,37 @@ test('setup is separate from credentials and only a completed marker allows star
     }),
   );
   await expect(run(requireSetup(t))).rejects.toThrow();
+});
+
+test('setup replacement preserves old credentials when invalidation fails and registry failure stays incomplete', async () => {
+  const t = targetFor(worktree);
+  await run(directory(t.state));
+  const old = {
+    version: 2 as const,
+    root: worktree,
+    id: t.id,
+    admin: { host: '/tmp/owner-only/socket', port: '55432', user: 'local', database: 'postgres' },
+    app: { host: '127.0.0.1' as const },
+    passwords: {
+      core_app: 'a'.repeat(64),
+      core_migrator: 'b'.repeat(64),
+      identity_app: 'c'.repeat(64),
+      identity_migrator: 'd'.repeat(64),
+    },
+    authSecret: 'e'.repeat(64),
+  };
+  await run(save(credentialsFile(t), old));
+  await mkdir(setupFile(t));
+  await expect(run(beginSetup(t, { ...old, authSecret: 'f'.repeat(64) }))).rejects.toThrow();
+  expect(await run(json<Credentials>(credentialsFile(t)))).toEqual(old);
+  await expect(run(requireSetup(t))).rejects.toThrow();
+
+  await rm(setupFile(t), { recursive: true, force: true });
+  await run(markSetup(t, 'incomplete'));
+  const registry = join(scratch, `case-${case_}/registry-entry`);
+  await mkdir(registry);
+  await expect(run(completeSetup(t, registry, { version: 1 }))).rejects.toThrow();
+  await expect(run(requireSetup(t))).rejects.toThrow(/incomplete/);
 });
 
 const legacyCredentials = (root: string, id: string) => ({
@@ -245,4 +320,17 @@ test('legacy credentials that are not exact, private and matching are rejected',
   await symlink(join(scratch, 'outside.json'), join(legacy, 'credentials.json'));
   await expect(run(migrateLegacyState(t))).rejects.toThrow(/rejected/);
   expect(await Bun.file(credentialsFile(t)).exists()).toBe(false);
+});
+
+test('legacy cleanup failure keeps the credential trigger for a safe retry', async () => {
+  const t = targetFor(worktree);
+  const { legacy } = await plantLegacy(legacyCredentials(worktree, t.id));
+  await rm(join(legacy, 'instance.json'));
+  await mkdir(join(legacy, 'instance.json'));
+  await expect(run(migrateLegacyState(t))).rejects.toThrow();
+  expect(await Bun.file(join(legacy, 'credentials.json')).exists()).toBe(true);
+  expect(await run(json<Credentials>(credentialsFile(t)))).toMatchObject({ version: 2 });
+  await rm(join(legacy, 'instance.json'), { recursive: true });
+  expect(await run(migrateLegacyState(t))).toBe('superseded');
+  expect(await readdir(legacy)).toEqual([]);
 });

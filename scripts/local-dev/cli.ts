@@ -1,7 +1,7 @@
 import { readdir, readFile, realpath, rm, stat } from 'node:fs/promises';
 import { isAbsolute, join } from 'node:path';
 import { Effect, Exit } from 'effect';
-import { adminSql, bootstrap } from './database';
+import { adminSql, bootstrap, verifyManagedDatabase, verifyManagedPostgres } from './database';
 import { waitHttp } from './graph';
 import {
   appHost,
@@ -30,9 +30,10 @@ import {
 import { command, execute, json, type ProcessRecord, save, task, verifiedProcess } from './runtime';
 import { startSession } from './startup';
 import {
+  beginSetup,
+  completeSetup,
   ensureStateTree,
   legacyCredentialsPresent,
-  markSetup,
   migrateLegacyState,
   requireSetup,
 } from './state';
@@ -176,9 +177,10 @@ const setup = (flags: string[]) =>
       );
     }
     if (rotate) c = { ...c, passwords: newPasswords(), authSecret: secret() };
-    // Setup is incomplete until both databases migrate. A failure at any point stays retryable.
-    yield* save(credentialsFile(self), c);
-    yield* markSetup(self, 'incomplete');
+    // Invalidate setup before changing credentials. If this write fails, the old credentials and
+    // completed marker remain intact; every later failure requires a successful setup retry.
+    yield* beginSetup(self, c);
+    yield* verifyManagedPostgres(c);
     yield* command(['bun', 'install', '--frozen-lockfile']);
     yield* bootstrap(c);
     yield* command(['cargo', 'build', '--locked', '-p', 'forumkit-core'], {
@@ -200,8 +202,7 @@ const setup = (flags: string[]) =>
         TRUSTED_ORIGIN: 'http://127.0.0.1:3000',
       },
     });
-    yield* markSetup(self, 'complete');
-    yield* save(join(registry, `${id}.json`), { version: 1, root, id });
+    yield* completeSetup(self, join(registry, `${id}.json`), { version: 1, root, id });
     console.info(
       `Setup complete: ${id}. Migrations run only by setup. Start: scripts/local-dev/run dev`,
     );
@@ -252,7 +253,14 @@ const recoverProcesses = (t: Target) =>
 const down = (t: Target) =>
   Effect.gen(function* () {
     const ownership = yield* maybeMetadata(t);
-    for (const s of yield* sessions(t)) {
+    const active = yield* sessions(t);
+    if (active.length > 1)
+      return yield* Effect.fail(
+        new OwnershipConflict(
+          `Multiple ForumKit sessions are owned by ${t.id}; none were stopped. Resolve the ownership conflict first.`,
+        ),
+      );
+    for (const s of active) {
       let recorded =
         ownership?.root === t.root && ownership.id === t.id && ownership.session?.id === s.id;
       if (
@@ -304,9 +312,10 @@ const dev = (selection: string) =>
           'Credentials from an earlier runner are inside the worktree. Run setup to move them.',
         ),
       );
-    yield* load(self);
+    const credentials = yield* load(self);
     // Credentials alone are not enough: setup must have completed, including both migrations.
     yield* requireSetup(self);
+    yield* verifyManagedDatabase(credentials);
     yield* doctor();
     const current = yield* sessions(self);
     if (current.length)
@@ -471,7 +480,15 @@ const registered = () =>
         console.error(`Skipped invalid, missing or moved worktree ${entryId}`);
         continue;
       }
-      targets.push(targetFor(entry.root));
+      const target = yield* Effect.try({
+        try: () => targetFor(entry.root),
+        catch: () => undefined,
+      });
+      if (!target) {
+        console.error(`Skipped missing or moved worktree ${entryId}`);
+        continue;
+      }
+      targets.push(target);
     }
     return targets;
   });
@@ -529,6 +546,7 @@ const downAll = () =>
             '--nonblock',
             '--conflict-exit-code',
             String(PEER_BUSY),
+            '--no-fork',
             lockFile(t),
             process.execPath,
             '--no-env-file',
@@ -606,6 +624,7 @@ try {
         '--nonblock',
         '--conflict-exit-code',
         String(PEER_BUSY),
+        '--no-fork',
         lockFile(self),
         process.execPath,
         '--no-env-file',

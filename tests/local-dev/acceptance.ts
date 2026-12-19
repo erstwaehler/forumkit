@@ -5,6 +5,7 @@ import { stat } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { Effect } from 'effect';
 import { closeCoreServiceClients, getCoreServiceInfo } from '../../packages/sdk/src/core.server';
+import { isAuthenticationRejection } from '../../scripts/local-dev/database';
 import {
   baseEnvironment,
   type Credentials,
@@ -15,7 +16,7 @@ import {
   secret,
   stateDirectory,
 } from '../../scripts/local-dev/model';
-import { command, json, task } from '../../scripts/local-dev/runtime';
+import { command, execute, json, task } from '../../scripts/local-dev/runtime';
 
 const roots = Bun.argv.slice(2).map((root) => resolve(root));
 if (roots.length !== 2 || roots[0] === roots[1])
@@ -116,8 +117,19 @@ await Effect.runPromise(
             // Wrong and missing passwords must be rejected by the server for every role.
             for (const password of [secret(), undefined]) {
               const { PGPASSWORD: _ignored, ...withoutPassword } = env;
-              const accepted = yield* command(
-                ['psql', '-X', '-w', '-At', '-v', 'ON_ERROR_STOP=1', '-c', 'SELECT 1'],
+              const refused = yield* execute(
+                [
+                  'psql',
+                  '-X',
+                  '-w',
+                  '-At',
+                  '-v',
+                  'ON_ERROR_STOP=1',
+                  '-v',
+                  'VERBOSITY=verbose',
+                  '-c',
+                  'SELECT 1',
+                ],
                 {
                   env: {
                     ...withoutPassword,
@@ -127,8 +139,12 @@ await Effect.runPromise(
                   },
                   quiet: true,
                 },
-              ).pipe(Effect.match({ onSuccess: () => true, onFailure: () => false }));
-              assert.equal(accepted, false, 'wrong or missing password must be rejected');
+              );
+              assert.notEqual(refused.code, 0, 'wrong or missing password must be rejected');
+              assert.ok(
+                isAuthenticationRejection(refused.stderr),
+                'the server must reject the password, not refuse or lose the connection',
+              );
               wrongPasswordDenials++;
             }
             if (kind === 'app') {
@@ -141,6 +157,40 @@ await Effect.runPromise(
             }
           }
         }
+      }
+      for (const owner of configurations) {
+        for (const service of ['core', 'identity'] as const)
+          for (const kind of ['app', 'migrator'] as const) {
+            const env = {
+              ...baseEnvironment(),
+              PGHOST: owner.app.host,
+              PGPORT: owner.admin.port,
+              PGUSER: roleName(owner, service, kind),
+              PGPASSWORD: owner.passwords[`${service}_${kind}`],
+              PGPASSFILE: '/nonexistent/forumkit-no-pgpass',
+              PGSERVICEFILE: '/nonexistent/forumkit-no-pg-service',
+              PGCONNECT_TIMEOUT: '3',
+            };
+            for (const database of ['postgres', 'template1']) {
+              const denied = yield* execute(
+                [
+                  'psql',
+                  '-X',
+                  '-w',
+                  '-At',
+                  '-v',
+                  'ON_ERROR_STOP=1',
+                  '-v',
+                  'VERBOSITY=verbose',
+                  '-c',
+                  'SELECT 1',
+                ],
+                { env: { ...env, PGDATABASE: database }, quiet: true },
+              );
+              assert.notEqual(denied.code, 0, `generated role must not connect to ${database}`);
+              assert.match(denied.stderr, /\b42501\b/, `server must deny CONNECT to ${database}`);
+            }
+          }
       }
       console.info(
         JSON.stringify({

@@ -1,7 +1,7 @@
 // Live PostgreSQL checks against throwaway clusters in /tmp with synthetic data only.
 // Requires initdb, pg_ctl and psql on PATH (see docs/operations/local-development.md).
 import { afterAll, expect, test } from 'bun:test';
-import { mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { Effect } from 'effect';
 import { bootstrap, verifyAuthentication } from '../../scripts/local-dev/database';
@@ -18,6 +18,7 @@ const available = Boolean(Bun.which('initdb') && Bun.which('pg_ctl') && Bun.whic
 const user = Bun.env['USER'] ?? 'postgres';
 const clusters: { data: string; directory: string }[] = [];
 const scratch = await realpath(await mkdtemp('/tmp/fkpg-'));
+const previousStateHome = Bun.env['XDG_STATE_HOME'];
 
 const freePort = () => {
   const probe = Bun.listen({ hostname: '127.0.0.1', port: 0, socket: { data() {} } });
@@ -51,8 +52,11 @@ async function createCluster(options: {
   logStatement?: string;
 }) {
   const directory = await mkdtemp(join(scratch, 'c-'));
-  const data = join(directory, 'data');
-  const socket = join(directory, 'socket');
+  Bun.env['XDG_STATE_HOME'] = directory;
+  const postgres = join(directory, 'forumkit', 'postgres');
+  const data = join(postgres, 'data');
+  const socket = join(postgres, 'socket');
+  await mkdir(postgres, { recursive: true, mode: 0o700 });
   const port = freePort();
   run([
     'initdb',
@@ -65,7 +69,7 @@ async function createCluster(options: {
     '--encoding=UTF8',
     '--no-locale',
   ]);
-  run(['mkdir', '-m', '700', socket]);
+  await mkdir(socket, { mode: 0o700 });
   await writeFile(
     join(data, 'postgresql.conf'),
     `${await readFile(join(data, 'postgresql.conf'), 'utf8')}
@@ -111,10 +115,12 @@ log_connections = off
       '-c',
       sql,
     ]);
-  return { credentials, log: join(directory, 'server.log'), admin };
+  return { credentials, data, log: join(directory, 'server.log'), admin };
 }
 afterAll(async () => {
   for (const { data } of clusters) Bun.spawnSync(['pg_ctl', '-D', data, '-m', 'immediate', 'stop']);
+  if (previousStateHome === undefined) delete Bun.env['XDG_STATE_HOME'];
+  else Bun.env['XDG_STATE_HOME'] = previousStateHome;
   await rm(scratch, { recursive: true, force: true });
 });
 const attempt = <A, E>(effect: Effect.Effect<A, E>) => Effect.runPromise(Effect.flip(effect));
@@ -123,15 +129,16 @@ const login = (
   service: 'core' | 'identity',
   kind: 'app' | 'migrator',
   password?: string,
+  database = databaseName(c, service),
 ) =>
   Effect.runPromise(
-    execute(['psql', '-X', '-w', '-At', '-c', 'SELECT current_user'], {
+    execute(['psql', '-X', '-w', '-At', '-v', 'VERBOSITY=verbose', '-c', 'SELECT current_user'], {
       env: {
         PATH: Bun.env['PATH'] ?? '',
         PGHOST: c.app.host,
         PGPORT: c.admin.port,
         PGUSER: roleName(c, service, kind),
-        PGDATABASE: databaseName(c, service),
+        PGDATABASE: database,
         PGPASSFILE: '/nonexistent/forumkit-no-pgpass',
         ...(password === undefined ? {} : { PGPASSWORD: password }),
       },
@@ -169,6 +176,15 @@ test.skipIf(!available)(
         expect(ok.stdout.trim()).toBe(role);
         expect((await login(c, service, kind, secret())).code).not.toBe(0);
         expect((await login(c, service, kind)).code).not.toBe(0);
+        for (const database of [
+          'postgres',
+          'template1',
+          databaseName(c, service === 'core' ? 'identity' : 'core'),
+        ]) {
+          const denied = await login(c, service, kind, c.passwords[`${service}_${kind}`], database);
+          expect(denied.code).not.toBe(0);
+          expect(denied.stderr).toMatch(/\b42501\b/);
+        }
         expect(
           cluster
             .admin(
@@ -199,14 +215,12 @@ test.skipIf(!available)(
 );
 
 test.skipIf(!available)(
-  'a server that does not enforce passwords (trust) is rejected and its generated roles are disabled',
+  'a trust-authenticated cluster is refused before provisioning any generated roles',
   async () => {
     const cluster = await createCluster({ hostAuth: 'trust', listen: '127.0.0.1' });
     const c = cluster.credentials;
     const failure = await attempt(bootstrap(c));
-    expect(failure.message).toMatch(
-      /accepted a wrong password|does not enforce password authentication/,
-    );
+    expect(failure.message).toMatch(/Could not prove SCRAM authentication/);
     for (const password of Object.values(c.passwords))
       expect(failure.message).not.toContain(password);
     for (const service of ['core', 'identity'] as const)
@@ -215,7 +229,7 @@ test.skipIf(!available)(
           cluster
             .admin(`SELECT rolcanlogin FROM pg_roles WHERE rolname='${roleName(c, service, kind)}'`)
             .trim(),
-        ).toBe('f');
+        ).toBe('');
     // The probe on its own also reports the violation for already provisioned roles.
     expect((await attempt(verifyAuthentication(c))).message).toMatch(/could not connect|accepted/);
   },
@@ -245,6 +259,104 @@ test.skipIf(!available || !ipv6Available)(
     const ok = await login(c, 'identity', 'app', c.passwords.identity_app);
     expect(ok.stdout.trim()).toBe(roleName(c, 'identity', 'app'));
     expect((await login(c, 'identity', 'app', secret())).code).not.toBe(0);
+  },
+  120_000,
+);
+
+test.skipIf(!available || !ipv6Available)(
+  'an unsafe IPv6 HBA rule disables generated roles even when IPv4 is password protected',
+  async () => {
+    const cluster = await createCluster({
+      hostAuth: 'scram-sha-256',
+      listen: '127.0.0.1,::1',
+    });
+    const c = cluster.credentials;
+    await Effect.runPromise(bootstrap(c));
+    const hbaPath = join(cluster.data, 'pg_hba.conf');
+    const original = await readFile(hbaPath, 'utf8');
+    expect(original).toContain('host all all ::1/128 scram-sha-256');
+    await writeFile(
+      hbaPath,
+      original.replace('host all all ::1/128 scram-sha-256', 'host all all ::1/128 trust'),
+    );
+    run(['pg_ctl', '-D', cluster.data, 'reload']);
+    const failure = await attempt(bootstrap(c));
+    expect(failure.message).toMatch(/Could not prove SCRAM authentication/);
+    for (const service of ['core', 'identity'] as const)
+      for (const kind of ['app', 'migrator'] as const)
+        expect(
+          cluster
+            .admin(`SELECT rolcanlogin FROM pg_roles WHERE rolname='${roleName(c, service, kind)}'`)
+            .trim(),
+        ).toBe('f');
+  },
+  120_000,
+);
+
+test.skipIf(!available)(
+  'an unmanaged database is refused before the cluster access policy is changed',
+  async () => {
+    const cluster = await createCluster({ hostAuth: 'scram-sha-256', listen: '127.0.0.1' });
+    cluster.admin('CREATE DATABASE unmanaged_for_test');
+    const failure = await attempt(bootstrap(cluster.credentials));
+    expect(failure.message).toMatch(/non-ForumKit database/);
+    expect(cluster.admin(`SELECT count(*) FROM pg_roles WHERE rolname LIKE 'fk_%'`).trim()).toBe(
+      '0',
+    );
+    expect(
+      cluster
+        .admin(`SELECT EXISTS (
+          SELECT 1 FROM pg_database d
+          CROSS JOIN LATERAL aclexplode(COALESCE(d.datacl, acldefault('d', d.datdba))) a
+          WHERE d.datname='postgres' AND a.grantee=0 AND a.privilege_type='CONNECT'
+        )`)
+        .trim(),
+    ).toBe('t');
+  },
+  120_000,
+);
+
+test.skipIf(!available)(
+  'setup refuses to rotate role settings while an application database session is active',
+  async () => {
+    const cluster = await createCluster({ hostAuth: 'scram-sha-256', listen: '127.0.0.1' });
+    const c = cluster.credentials;
+    await Effect.runPromise(bootstrap(c));
+    const env = {
+      PATH: Bun.env['PATH'] ?? '',
+      HOME: Bun.env['HOME'] ?? '',
+      PGHOST: c.app.host,
+      PGPORT: c.admin.port,
+      PGUSER: roleName(c, 'core', 'app'),
+      PGPASSWORD: c.passwords.core_app,
+      PGDATABASE: databaseName(c, 'core'),
+      PGPASSFILE: '/nonexistent/forumkit-no-pgpass',
+      PGSERVICEFILE: '/nonexistent/forumkit-no-pg-service',
+    };
+    const child = Bun.spawn(['psql', '-X', '-w', '-c', 'SELECT pg_sleep(60)'], {
+      env,
+      stdin: 'ignore',
+      stdout: 'ignore',
+      stderr: 'ignore',
+    });
+    try {
+      let active = false;
+      for (let attempt_ = 0; attempt_ < 50; attempt_++) {
+        active =
+          cluster
+            .admin(
+              `SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE usename='${roleName(c, 'core', 'app')}')`,
+            )
+            .trim() === 't';
+        if (active) break;
+        await Bun.sleep(20);
+      }
+      expect(active).toBe(true);
+      expect((await attempt(bootstrap(c))).message).toMatch(/sessions are still active/);
+    } finally {
+      child.kill('SIGTERM');
+      await child.exited;
+    }
   },
   120_000,
 );

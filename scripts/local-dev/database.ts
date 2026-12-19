@@ -1,8 +1,11 @@
+import { join } from 'node:path';
 import { Effect } from 'effect';
 import {
+  appHost,
   baseEnvironment,
   type Credentials,
   databaseName,
+  forumkitStateRoot,
   localHost,
   localPort,
   roleName,
@@ -32,7 +35,7 @@ export function bootstrapSql(c: Credentials, service: 'core' | 'identity') {
     .map(([kind, name]) => {
       const verifier = scramVerifier(c.passwords[`${service}_${kind}`]);
       return `SELECT 'CREATE ROLE ${name}' WHERE NOT EXISTS (SELECT FROM pg_roles WHERE rolname='${name}') \\gexec
-ALTER ROLE ${name} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS PASSWORD '${verifier}';`;
+ALTER ROLE ${name} NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS NOINHERIT PASSWORD '${verifier}';`;
     })
     .join('\n');
   return `BEGIN;
@@ -94,23 +97,42 @@ export const adminSql = (c: Credentials, input: string) =>
     timeout: 30_000,
   });
 
-const AUTHENTICATION_REJECTED =
-  /password authentication failed|no password supplied|authentication failed|no pg_hba\.conf entry/i;
+export const isAuthenticationRejection = (diagnostic: string) => /\b28P01\b/.test(diagnostic);
 // Connects as a generated role to the application listener. `password` undefined sends none.
-const probe = (c: Credentials, role: string, database: string, password: string | undefined) =>
-  execute(['psql', '-X', '-w', '-At', '-v', 'ON_ERROR_STOP=1', '-c', 'SELECT current_user'], {
-    env: {
-      ...baseEnvironment(),
-      ...pinned,
-      PGHOST: c.app.host,
-      PGPORT: localPort(c.admin.port),
-      PGUSER: role,
-      PGDATABASE: database,
-      ...(password === undefined ? {} : { PGPASSWORD: password }),
+const probe = (
+  c: Credentials,
+  host: string,
+  role: string,
+  database: string,
+  password: string | undefined,
+) =>
+  execute(
+    [
+      'psql',
+      '-X',
+      '-w',
+      '-At',
+      '-v',
+      'ON_ERROR_STOP=1',
+      '-v',
+      'VERBOSITY=verbose',
+      '-c',
+      'SELECT current_user',
+    ],
+    {
+      env: {
+        ...baseEnvironment(),
+        ...pinned,
+        PGHOST: host,
+        PGPORT: localPort(c.admin.port),
+        PGUSER: role,
+        PGDATABASE: database,
+        ...(password === undefined ? {} : { PGPASSWORD: password }),
+      },
+      quiet: true,
+      timeout: 30_000,
     },
-    quiet: true,
-    timeout: 30_000,
-  });
+  );
 
 /**
  * Proves the application listener enforces the generated credentials for every worktree role:
@@ -118,75 +140,369 @@ const probe = (c: Credentials, role: string, database: string, password: string 
  * a refused connection). This is the effective policy, so it covers trust rules, ident, host
  * lists and anything else in the server's pg_hba configuration that a catalog read could miss.
  */
-export const verifyAuthentication = (c: Credentials) =>
+export const verifyAuthentication = (c: Credentials, hosts: string[] = [c.app.host]) =>
   Effect.gen(function* () {
-    for (const service of SERVICES)
-      for (const kind of KINDS) {
-        const role = roleName(c, service, kind);
-        const database = databaseName(c, service);
-        const accepted = yield* probe(c, role, database, c.passwords[`${service}_${kind}`]);
-        if (accepted.code !== 0 || accepted.stdout.trim() !== role)
-          return yield* Effect.fail(
-            new Error(
-              `Generated ${service} ${kind} role could not connect to the application listener ${c.app.host}:${c.admin.port}. Check listen_addresses and pg_hba rules for it.`,
-            ),
-          );
-        for (const [label, password] of [
-          ['wrong', secret()],
-          ['missing', undefined],
-        ] as const) {
-          const refused = yield* probe(c, role, database, password);
-          if (refused.code === 0)
+    for (const host of hosts)
+      for (const service of SERVICES)
+        for (const kind of KINDS) {
+          const role = roleName(c, service, kind);
+          const database = databaseName(c, service);
+          const accepted = yield* probe(c, host, role, database, c.passwords[`${service}_${kind}`]);
+          if (accepted.code !== 0 || accepted.stdout.trim() !== role)
             return yield* Effect.fail(
               new Error(
-                `PostgreSQL accepted a ${label} password for a generated ${service} ${kind} role on ${c.app.host}:${c.admin.port}. The server does not enforce password authentication for this listener (for example a trust rule). Use scram-sha-256 for host connections.`,
+                `Generated ${service} ${kind} role could not connect to the application listener ${host}:${c.admin.port}. Check the managed cluster's listener and SCRAM rules.`,
               ),
             );
-          if (!AUTHENTICATION_REJECTED.test(refused.stderr))
-            return yield* Effect.fail(
-              new Error(
-                `Could not verify password enforcement for a generated ${service} ${kind} role: the ${label}-password probe failed for another reason.`,
-              ),
-            );
+          for (const [label, password] of [
+            ['wrong', secret()],
+            ['missing', undefined],
+          ] as const) {
+            const refused = yield* probe(c, host, role, database, password);
+            if (refused.code === 0)
+              return yield* Effect.fail(
+                new Error(
+                  `PostgreSQL accepted a ${label} password for a generated ${service} ${kind} role on ${host}:${c.admin.port}. Password authentication is not enforced on this listener.`,
+                ),
+              );
+            if (!isAuthenticationRejection(refused.stderr))
+              return yield* Effect.fail(
+                new Error(
+                  `Could not verify password enforcement for a generated ${service} ${kind} role on ${host}: the ${label}-password probe failed for another reason.`,
+                ),
+              );
+          }
         }
-      }
   });
 
-// Containment after a failed policy check, so a role that may be reachable without its password
-// is not left able to log in. Setup re-enables it when it is provisioned again.
-const disableRoles = (c: Credentials) =>
+const generatedRolePattern = '^fk_[a-f0-9]{24}_(core|identity)_(app|migrator)$';
+const generatedRoles = (c: Credentials) =>
+  SERVICES.flatMap((service) => KINDS.map((kind) => roleName(c, service, kind)));
+
+const disableGeneratedRoles = (c: Credentials) =>
   adminSql(
     c,
-    SERVICES.flatMap((service) =>
-      KINDS.map((kind) => `ALTER ROLE ${roleName(c, service, kind)} NOLOGIN;`),
-    ).join('\n'),
-  ).pipe(Effect.ignore);
+    `DO $$ DECLARE role_name text; BEGIN
+  FOR role_name IN SELECT rolname FROM pg_roles WHERE rolname ~ '${generatedRolePattern}' LOOP
+    EXECUTE format('ALTER ROLE %I NOLOGIN', role_name);
+  END LOOP;
+END $$;`,
+  );
+
+const disableWorktreeRoles = (c: Credentials) =>
+  adminSql(
+    c,
+    `SELECT format('ALTER ROLE %I NOLOGIN', rolname)
+FROM pg_roles WHERE rolname = ANY(ARRAY[${generatedRoles(c)
+      .map((role) => `'${role}'`)
+      .join(',')}])
+\\gexec`,
+  );
+
+const checkManagedHost = (c: Credentials) =>
+  Effect.gen(function* () {
+    if (c.admin.database !== 'postgres')
+      return yield* Effect.fail(
+        new Error('Local setup must connect to the managed postgres database'),
+      );
+    const settingsText = yield* command(
+      [
+        'psql',
+        '-X',
+        '-w',
+        '-At',
+        '-c',
+        `SELECT json_build_object(
+          'dataDirectory', current_setting('data_directory'),
+          'configFile', current_setting('config_file'),
+          'hbaFile', current_setting('hba_file'),
+          'socketDirectories', current_setting('unix_socket_directories'),
+          'port', current_setting('port'),
+          'listenAddresses', current_setting('listen_addresses'),
+          'passwordEncryption', current_setting('password_encryption'),
+          'superuser', (SELECT rolsuper FROM pg_roles WHERE rolname=current_user)
+        )`,
+      ],
+      { env: adminEnvironment(c), quiet: true, redact: secrets(c) },
+    );
+    let settings: {
+      dataDirectory: string;
+      configFile: string;
+      hbaFile: string;
+      socketDirectories: string;
+      port: string;
+      listenAddresses: string;
+      passwordEncryption: string;
+      superuser: boolean;
+    };
+    try {
+      settings = JSON.parse(settingsText);
+    } catch {
+      return yield* Effect.fail(new Error('Could not inspect the local PostgreSQL cluster safely'));
+    }
+    const data = join(forumkitStateRoot(), 'postgres', 'data');
+    const state = join(forumkitStateRoot(), 'postgres');
+    if (
+      settings.dataDirectory !== data ||
+      settings.configFile !== join(data, 'postgresql.conf') ||
+      settings.hbaFile !== join(data, 'pg_hba.conf') ||
+      settings.socketDirectories !== join(state, 'socket') ||
+      settings.port !== localPort(c.admin.port) ||
+      settings.passwordEncryption !== 'scram-sha-256' ||
+      !settings.superuser
+    )
+      return yield* Effect.fail(
+        new Error(
+          'The admin connection is not the runner-managed PostgreSQL cluster. Existing clusters are not modified; use scripts/local-dev/host-postgres.sh.',
+        ),
+      );
+    const configured = settings.listenAddresses.split(',').map((address) => address.trim());
+    if (
+      !configured.length ||
+      configured.some((address) => !['127.0.0.1', '::1', 'localhost'].includes(address))
+    )
+      return yield* Effect.fail(
+        new Error('The managed PostgreSQL cluster must listen only on loopback addresses'),
+      );
+    const hosts = [
+      ...new Set(
+        configured.flatMap((address) =>
+          address === 'localhost' ? ['127.0.0.1', '::1'] : [address],
+        ),
+      ),
+    ];
+    if (!hosts.includes(appHost(c.app.host)))
+      return yield* Effect.fail(
+        new Error(`The managed PostgreSQL cluster does not listen on ${c.app.host}`),
+      );
+    return hosts;
+  });
+
+const requireScramPolicy = (c: Credentials, hosts: string[]) =>
+  Effect.gen(function* () {
+    const output = yield* command(
+      [
+        'psql',
+        '-X',
+        '-w',
+        '-At',
+        '-c',
+        `SELECT json_build_object(
+          'valid', NOT EXISTS (
+            SELECT 1 FROM pg_hba_file_rules
+            WHERE error IS NOT NULL OR (type LIKE 'host%' AND auth_method IS DISTINCT FROM 'scram-sha-256')
+          ),
+          'ipv4', EXISTS (
+            SELECT 1 FROM pg_hba_file_rules
+            WHERE type='host' AND database @> ARRAY['all'] AND user_name @> ARRAY['all']
+              AND address='127.0.0.1'::inet AND auth_method='scram-sha-256'
+          ),
+          'ipv6', EXISTS (
+            SELECT 1 FROM pg_hba_file_rules
+            WHERE type='host' AND database @> ARRAY['all'] AND user_name @> ARRAY['all']
+              AND address='::1'::inet AND auth_method='scram-sha-256'
+          )
+        )`,
+      ],
+      { env: adminEnvironment(c), quiet: true, redact: secrets(c) },
+    ).pipe(Effect.match({ onSuccess: (value) => value, onFailure: () => undefined }));
+    let policy: { valid: boolean; ipv4: boolean; ipv6: boolean } | undefined;
+    try {
+      if (output) policy = JSON.parse(output);
+    } catch {
+      policy = undefined;
+    }
+    if (
+      policy?.valid === true &&
+      (!hosts.includes('127.0.0.1') || policy.ipv4) &&
+      (!hosts.includes('::1') || policy.ipv6)
+    )
+      return;
+
+    const contained = yield* disableGeneratedRoles(c).pipe(
+      Effect.match({ onSuccess: () => true, onFailure: () => false }),
+    );
+    return yield* Effect.fail(
+      new Error(
+        `Could not prove SCRAM authentication for every managed loopback listener. ${contained ? 'All generated roles were set to NOLOGIN.' : 'The runner could not disable existing generated roles; they may still accept logins. Disable them manually.'} Existing database sessions may remain connected; stop them. Fix pg_hba.conf and rerun setup.`,
+      ),
+    );
+  });
+
+const assertManagedDatabaseNames = (c: Credentials) =>
+  Effect.gen(function* () {
+    const unmanaged = yield* command(
+      [
+        'psql',
+        '-X',
+        '-w',
+        '-At',
+        '-c',
+        `SELECT datname FROM pg_database
+         WHERE datallowconn AND datname NOT IN ('postgres','template0','template1')
+           AND datname !~ '^fk_[a-f0-9]{24}_(core|identity)$'`,
+      ],
+      { env: adminEnvironment(c), quiet: true, redact: secrets(c) },
+    );
+    if (unmanaged.trim())
+      return yield* Effect.fail(
+        new Error(
+          'The managed PostgreSQL cluster contains a non-ForumKit database. Remove it or use a dedicated runner-managed cluster.',
+        ),
+      );
+  });
+
+const assertManagedDatabaseScope = (c: Credentials, requireWorktreeRoles = true) =>
+  Effect.gen(function* () {
+    const unsafe = yield* command(
+      [
+        'psql',
+        '-X',
+        '-w',
+        '-At',
+        '-c',
+        `SELECT EXISTS (
+          SELECT 1 FROM pg_database d
+          CROSS JOIN LATERAL aclexplode(COALESCE(d.datacl, acldefault('d', d.datdba))) a
+          WHERE a.grantee=0 AND a.privilege_type='CONNECT'
+            AND (d.datname IN ('postgres','template1')
+              OR d.datname ~ '^fk_[a-f0-9]{24}_(core|identity)$')
+        )`,
+      ],
+      { env: adminEnvironment(c), quiet: true, redact: secrets(c) },
+    );
+    if (unsafe.trim() === 't')
+      return yield* Effect.fail(
+        new Error('Generated roles can connect to a PostgreSQL system database; run setup again.'),
+      );
+    const roles = generatedRoles(c)
+      .map((role) => `'${role}'`)
+      .join(',');
+    const crossAccess = yield* command(
+      [
+        'psql',
+        '-X',
+        '-w',
+        '-At',
+        '-c',
+        `SELECT EXISTS (
+          SELECT 1 FROM pg_roles r CROSS JOIN pg_database d
+          WHERE r.rolname = ANY(ARRAY[${roles}]) AND d.datallowconn
+            AND d.datname <> regexp_replace(r.rolname, '_(app|migrator)$', '')
+            AND has_database_privilege(r.rolname, d.datname, 'CONNECT')
+        )`,
+      ],
+      { env: adminEnvironment(c), quiet: true, redact: secrets(c) },
+    );
+    if (crossAccess.trim() === 't')
+      return yield* Effect.fail(
+        new Error(
+          'A generated role can connect outside its worktree databases; setup is required.',
+        ),
+      );
+    if (requireWorktreeRoles) {
+      const missingAccess = yield* command(
+        [
+          'psql',
+          '-X',
+          '-w',
+          '-At',
+          '-c',
+          `SELECT EXISTS (
+            SELECT 1 FROM unnest(ARRAY[${roles}]) AS role_name
+            WHERE NOT EXISTS (
+              SELECT 1 FROM pg_database d
+              WHERE d.datname = regexp_replace(role_name, '_(app|migrator)$', '')
+                AND has_database_privilege(role_name, d.datname, 'CONNECT')
+            )
+          )`,
+        ],
+        { env: adminEnvironment(c), quiet: true, redact: secrets(c) },
+      );
+      if (missingAccess.trim() === 't')
+        return yield* Effect.fail(
+          new Error('A generated role cannot connect to its worktree database; run setup again.'),
+        );
+    }
+  });
+
+export const verifyManagedPostgres = (c: Credentials) =>
+  Effect.gen(function* () {
+    const hosts = yield* checkManagedHost(c);
+    yield* requireScramPolicy(c, hosts);
+  });
+
+/** Fail closed before a service starts if state points at an unmanaged or unsafe database. */
+export const verifyManagedDatabase = (c: Credentials) =>
+  Effect.gen(function* () {
+    yield* verifyManagedPostgres(c);
+    yield* assertManagedDatabaseNames(c);
+    yield* assertManagedDatabaseScope(c);
+  });
 
 export const bootstrap = (c: Credentials) =>
   Effect.gen(function* () {
-    // This guard is checked before any DDL. Existing host must be loopback/socket only.
-    const addresses = yield* command(['psql', '-X', '-w', '-At', '-c', 'SHOW listen_addresses'], {
-      env: adminEnvironment(c),
-      quiet: true,
-      redact: secrets(c),
-    });
-    const listening = addresses.split(',').map((a) => a.trim());
-    if (listening.some((a) => !['', 'localhost', '127.0.0.1', '::1'].includes(a))) {
+    const hosts = yield* checkManagedHost(c);
+    yield* requireScramPolicy(c, hosts);
+    yield* assertManagedDatabaseNames(c);
+    const active = yield* command(
+      [
+        'psql',
+        '-X',
+        '-w',
+        '-At',
+        '-c',
+        `SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+          WHERE usename = ANY(ARRAY[${generatedRoles(c)
+            .map((role) => `'${role}'`)
+            .join(',')}])
+            AND pid <> pg_backend_pid())`,
+      ],
+      { env: adminEnvironment(c), quiet: true, redact: secrets(c) },
+    );
+    if (active.trim() === 't')
       return yield* Effect.fail(
-        new Error('Shared PostgreSQL must listen only on loopback or Unix sockets'),
+        new Error('Generated role sessions are still active; stop this worktree before setup.'),
       );
-    }
-    if (!listening.includes('localhost') && !listening.includes(c.app.host)) {
-      return yield* Effect.fail(
-        new Error(
-          `PostgreSQL does not listen on ${c.app.host}. Set FK_LOCAL_APP_PGHOST to the loopback address it serves.`,
-        ),
-      );
-    }
+    yield* adminSql(
+      c,
+      `REVOKE ALL ON DATABASE postgres, template1 FROM PUBLIC;
+DO $$ DECLARE database_name text; role_name text; BEGIN
+  FOR database_name IN SELECT datname FROM pg_database WHERE datname ~ '^fk_[a-f0-9]{24}_(core|identity)$' LOOP
+    EXECUTE format('REVOKE ALL ON DATABASE %I FROM PUBLIC', database_name);
+  END LOOP;
+  FOR role_name IN SELECT rolname FROM pg_roles WHERE rolname ~ '${generatedRolePattern}' LOOP
+    EXECUTE format('REVOKE ALL ON DATABASE postgres, template1 FROM %I', role_name);
+  END LOOP;
+END $$;`,
+    );
+    yield* disableWorktreeRoles(c);
     yield* adminSql(c, bootstrapSql(c, 'core'));
     yield* adminSql(c, bootstrapSql(c, 'identity'));
-    yield* verifyAuthentication(c).pipe(
-      Effect.tapError(() => disableRoles(c)),
-      Effect.mapError((error) => new Error(redactText(error.message, secrets(c)))),
+    yield* assertManagedDatabaseScope(c);
+    yield* adminSql(
+      c,
+      `BEGIN;
+${generatedRoles(c)
+  .map((role) => `ALTER ROLE ${role} LOGIN;`)
+  .join('\n')}
+COMMIT;`,
+    );
+    yield* verifyAuthentication(c, hosts).pipe(
+      Effect.catch((error) =>
+        Effect.gen(function* () {
+          const contained = yield* disableGeneratedRoles(c).pipe(
+            Effect.match({ onSuccess: () => true, onFailure: () => false }),
+          );
+          const containment = contained
+            ? ' All generated roles were set to NOLOGIN.'
+            : ' The runner could not disable existing generated roles; they may still accept logins. Disable them manually and stop active database sessions.';
+          return yield* Effect.fail(
+            new Error(
+              `${redactText(error.message, secrets(c))}${containment} Existing database sessions may remain connected; stop them.`,
+            ),
+          );
+        }),
+      ),
     );
   });
