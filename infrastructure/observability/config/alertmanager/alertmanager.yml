@@ -1,0 +1,19 @@
+# Alertmanager routing. By default every alert goes to a receiver with NO integrations, so nothing is
+# sent anywhere. To enable real notification, add a reviewed receiver (secrets via *_file paths mounted
+# from the host secret directory) and change the route; see infrastructure/monitoring/ALERT-ROUTING.md.
+route:
+  receiver: blackhole
+  group_by: [alertname, severity]
+  group_wait: 30s
+  group_interval: 5m
+  repeat_interval: 4h
+  routes:
+    - matchers: [severity="page"]
+      receiver: blackhole
+      repeat_interval: 1h
+receivers:
+  - name: blackhole
+inhibit_rules:
+  - source_matchers: [severity="page"]
+    target_matchers: [severity="ticket"]
+    equal: [alertname]

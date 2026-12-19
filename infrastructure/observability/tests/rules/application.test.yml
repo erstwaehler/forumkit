@@ -1,0 +1,185 @@
+# promtool unit tests for config/prometheus/rules/application.yml. Synthetic series only.
+# Run: promtool test rules tests/rules/application.test.yml  (rule_files are relative to this file)
+rule_files:
+  - ../../config/prometheus/rules/application.yml
+
+evaluation_interval: 30s
+
+tests:
+  # ------------------------------------------------------ recording rules
+  - name: recording rules compute rate and quantiles by service and method
+    interval: 1m
+    input_series:
+      # 60 requests per minute (1 req/s), all of them <= 0.1 s except 10% in (0.1, 0.5].
+      - series: 'forumkit_rpc_request_duration_seconds_count{service="core", method="GetServiceInfo", job="forumkit-core"}'
+        values: "0+60x20"
+      - series: 'forumkit_rpc_request_duration_seconds_bucket{service="core", method="GetServiceInfo", job="forumkit-core", le="0.1"}'
+        values: "0+54x20"
+      - series: 'forumkit_rpc_request_duration_seconds_bucket{service="core", method="GetServiceInfo", job="forumkit-core", le="0.5"}'
+        values: "0+60x20"
+      - series: 'forumkit_rpc_request_duration_seconds_bucket{service="core", method="GetServiceInfo", job="forumkit-core", le="+Inf"}'
+        values: "0+60x20"
+    promql_expr_test:
+      - expr: service_method:forumkit_rpc_request_duration_seconds_count:rate5m
+        eval_time: 10m
+        exp_samples:
+          - labels: 'service_method:forumkit_rpc_request_duration_seconds_count:rate5m{service="core", method="GetServiceInfo"}'
+            value: 1
+      # p50: rank 0.5*60=30 within first bucket (0..0.1, 54 obs) => 0.1*30/54
+      - expr: round(service_method:forumkit_rpc_request_duration_seconds:p50_5m, 0.001)
+        eval_time: 10m
+        exp_samples:
+          - labels: '{service="core", method="GetServiceInfo"}'
+            value: 0.056
+      # p95: rank 57 falls in (0.1, 0.5]: 0.1 + 0.4*(57-54)/6 = 0.3
+      - expr: round(service_method:forumkit_rpc_request_duration_seconds:p95_5m, 0.001)
+        eval_time: 10m
+        exp_samples:
+          - labels: '{service="core", method="GetServiceInfo"}'
+            value: 0.3
+      # p99: rank 59.4 => 0.1 + 0.4*(59.4-54)/6 = 0.46
+      - expr: round(service_method:forumkit_rpc_request_duration_seconds:p99_5m, 0.001)
+        eval_time: 10m
+        exp_samples:
+          - labels: '{service="core", method="GetServiceInfo"}'
+            value: 0.46
+      - expr: round(service:forumkit_rpc_request_duration_seconds:p95_5m, 0.001)
+        eval_time: 10m
+        exp_samples:
+          - labels: '{service="core"}'
+            value: 0.3
+
+  - name: recording rules emit nothing when no series exists
+    interval: 1m
+    input_series:
+      - series: 'up{job="prometheus"}'
+        values: "1x20"
+    promql_expr_test:
+      - expr: service_method:forumkit_rpc_request_duration_seconds_count:rate5m
+        eval_time: 10m
+        exp_samples: []
+      - expr: round(service_method:forumkit_rpc_request_duration_seconds:p95_5m, 0.001)
+        eval_time: 10m
+        exp_samples: []
+
+  # ------------------------------------------------------------- latency
+  - name: p95 latency alert fires on sustained slow traffic
+    interval: 1m
+    input_series:
+      # 60 req/min; 50% of requests exceed 0.5 s (le=0.5 holds 30), p95 lands in (0.5, 1].
+      - series: 'forumkit_rpc_request_duration_seconds_count{service="core", method="GetServiceInfo"}'
+        values: "0+60x40"
+      - series: 'forumkit_rpc_request_duration_seconds_bucket{service="core", method="GetServiceInfo", le="0.5"}'
+        values: "0+30x40"
+      - series: 'forumkit_rpc_request_duration_seconds_bucket{service="core", method="GetServiceInfo", le="1"}'
+        values: "0+58x40"
+      - series: 'forumkit_rpc_request_duration_seconds_bucket{service="core", method="GetServiceInfo", le="+Inf"}'
+        values: "0+60x40"
+    alert_rule_test:
+      - eval_time: 30m
+        alertname: ForumKitRpcLatencyP95High
+        exp_alerts:
+          - exp_labels:
+              severity: ticket
+              component: application
+              service: core
+              method: GetServiceInfo
+            exp_annotations:
+              summary: "p95 RPC latency above 500 ms for core/GetServiceInfo"
+              description: "The 5-minute p95 of forumkit_rpc_request_duration_seconds has stayed above 0.5 s for 10 minutes while traffic is above 0.05 req/s."
+              runbook: infrastructure/monitoring/RUNBOOK.md#application-latency
+      # Before the 10m for: has elapsed.
+      - {eval_time: 8m, alertname: ForumKitRpcLatencyP95High, exp_alerts: []}
+
+  - name: p95 latency alert stays quiet for fast traffic
+    interval: 1m
+    input_series:
+      - series: 'forumkit_rpc_request_duration_seconds_count{service="core", method="GetServiceInfo"}'
+        values: "0+60x40"
+      - series: 'forumkit_rpc_request_duration_seconds_bucket{service="core", method="GetServiceInfo", le="0.1"}'
+        values: "0+60x40"
+      - series: 'forumkit_rpc_request_duration_seconds_bucket{service="core", method="GetServiceInfo", le="+Inf"}'
+        values: "0+60x40"
+    alert_rule_test:
+      - {eval_time: 30m, alertname: ForumKitRpcLatencyP95High, exp_alerts: []}
+
+  - name: p95 latency alert is suppressed at very low traffic
+    interval: 1m
+    input_series:
+      # About 0.02 req/s: one request per 50 s, each slow (1.2 s). Rate is below the 0.05 req/s gate.
+      - series: 'forumkit_rpc_request_duration_seconds_count{service="core", method="GetServiceInfo"}'
+        values: "0+1x40"
+      - series: 'forumkit_rpc_request_duration_seconds_bucket{service="core", method="GetServiceInfo", le="0.5"}'
+        values: "0+0x40"
+      - series: 'forumkit_rpc_request_duration_seconds_bucket{service="core", method="GetServiceInfo", le="2"}'
+        values: "0+1x40"
+      - series: 'forumkit_rpc_request_duration_seconds_bucket{service="core", method="GetServiceInfo", le="+Inf"}'
+        values: "0+1x40"
+    alert_rule_test:
+      - {eval_time: 30m, alertname: ForumKitRpcLatencyP95High, exp_alerts: []}
+
+  # ------------------------------------------------- gating on 'never reported'
+  - name: metrics-missing and no-traffic alerts are silent when nothing ever reported
+    interval: 1m
+    input_series:
+      - series: 'up{job="prometheus", instance="localhost:9090"}'
+        values: "1x300"
+    alert_rule_test:
+      - {eval_time: 3h, alertname: ForumKitRpcMetricsMissing, exp_alerts: []}
+      - {eval_time: 3h, alertname: ForumKitRpcNoTraffic, exp_alerts: []}
+      - {eval_time: 3h, alertname: ForumKitRpcLatencyP95High, exp_alerts: []}
+
+  - name: metrics-missing fires after a reporting service disappears
+    interval: 1m
+    input_series:
+      # Reports for 30 minutes, then the series stops (stale after the 5 minute lookback).
+      - series: 'forumkit_rpc_request_duration_seconds_count{service="core", method="GetServiceInfo", job="forumkit-core"}'
+        values: "0+10x30"
+      # A second service keeps reporting and must not fire.
+      - series: 'forumkit_rpc_request_duration_seconds_count{service="solver", method="Solve", job="forumkit-solver"}'
+        values: "0+10x120"
+    alert_rule_test:
+      # Still reporting.
+      - {eval_time: 20m, alertname: ForumKitRpcMetricsMissing, exp_alerts: []}
+      # Last sample at 30m, lookback ends 35m, for: 10m => fires by 50m.
+      - eval_time: 55m
+        alertname: ForumKitRpcMetricsMissing
+        exp_alerts:
+          - exp_labels:
+              severity: info
+              component: application
+              service: core
+            exp_annotations:
+              summary: "RPC metrics for core are missing"
+              description: "forumkit_rpc_request_duration_seconds series for this service were seen in the last 7 days but have no current samples. The service may be down, the Collector scrape target list may be empty, or the export path is broken."
+              runbook: infrastructure/monitoring/RUNBOOK.md#telemetry-gap
+
+  - name: no-traffic fires for a flat counter after earlier traffic, not while traffic flows
+    interval: 1m
+    input_series:
+      # Counter rises for 30 minutes, then stays constant for 4 hours (series still present).
+      - series: 'forumkit_rpc_request_duration_seconds_count{service="core", method="GetServiceInfo", job="forumkit-core"}'
+        values: "0+10x30 300+0x240"
+      - series: 'forumkit_rpc_request_duration_seconds_count{service="solver", method="Solve", job="forumkit-solver"}'
+        values: "0+10x270"
+    alert_rule_test:
+      - {eval_time: 20m, alertname: ForumKitRpcNoTraffic, exp_alerts: []}
+      - eval_time: 4h
+        alertname: ForumKitRpcNoTraffic
+        exp_alerts:
+          - exp_labels:
+              severity: info
+              component: application
+              service: core
+            exp_annotations:
+              summary: "No RPC requests for core in 2 hours"
+              description: "The service handled requests within the last 7 days but none in the last 2 hours. This can be normal outside event hours."
+              runbook: infrastructure/monitoring/RUNBOOK.md#telemetry-gap
+
+  - name: no-traffic is gated when the counter has never moved
+    interval: 1m
+    input_series:
+      - series: 'forumkit_rpc_request_duration_seconds_count{service="core", method="GetServiceInfo", job="forumkit-core"}'
+        values: "0x300"
+    alert_rule_test:
+      - {eval_time: 4h, alertname: ForumKitRpcNoTraffic, exp_alerts: []}

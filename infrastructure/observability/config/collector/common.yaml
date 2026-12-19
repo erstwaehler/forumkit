@@ -1,0 +1,197 @@
+# Shared Collector pipeline: sanitization, limits, durable queues, exporters.
+# Receivers/auth/TLS live in local.yaml or host.yaml and are merged with this file
+# (otelcol --config=common.yaml --config=local.yaml).
+extensions:
+  health_check:
+    endpoint: 0.0.0.0:13133
+  file_storage/queue:
+    # Persistent sending queues live on the data volume and are archived by backup/freeze.
+    directory: /var/lib/otelcol/queue
+    create_directory: false
+    timeout: 10s
+    fsync: true
+    compaction:
+      on_start: true
+      directory: /tmp
+      max_transaction_size: 65536
+
+receivers:
+  # Scrape Core's private /metrics through file service discovery. The target list is operator-owned
+  # (see infrastructure/observability/host/README.md); an empty file means no scrape.
+  prometheus/core:
+    config:
+      scrape_configs:
+        - job_name: forumkit-core
+          scrape_interval: 15s
+          scrape_timeout: 10s
+          sample_limit: 5000
+          label_limit: 20
+          label_value_length_limit: 128
+          file_sd_configs:
+            - files: [/etc/otelcol/targets/*.yml]
+          metric_relabel_configs:
+            # Only forumkit_* application series and the standard process/runtime series enter.
+            - source_labels: [__name__]
+              regex: "forumkit_.*|process_.*|up"
+              action: keep
+
+processors:
+  memory_limiter:
+    check_interval: 1s
+    limit_mib: 384
+    spike_limit_mib: 96
+
+  # Allow-list sanitization. Unknown keys are removed rather than trusted, and values that look like
+  # secrets or personal data are masked even under an allowed key.
+  redaction/allowlist:
+    allow_all_keys: false
+    allowed_keys:
+      - service.name
+      - service.namespace
+      - service.version
+      - service.instance.id
+      - deployment.environment.name
+      - telemetry.sdk.name
+      - telemetry.sdk.language
+      - telemetry.sdk.version
+      - otel.scope.name
+      - otel.scope.version
+      - otel.status_code
+      - otel.status_description
+      - rpc.system
+      - rpc.service
+      - rpc.method
+      - rpc.grpc.status_code
+      - http.request.method
+      - http.response.status_code
+      - http.route
+      - url.scheme
+      - error.type
+      - code.function
+      - thread.name
+      - level
+      - target
+      - event
+      - job
+      - instance
+      - service
+      - method
+      - status
+      - grpc_code
+      - le
+      - quantile
+      - queue
+      - mode
+    blocked_key_patterns:
+      - ".*(authorization|cookie|token|secret|password|passwd|session|credential|api[_-]?key|qr).*"
+      - ".*(email|e-mail|mail).*"
+      - "(?i).*(first|last|full|given|family|sur|display)[._-]?name.*"
+      - ".*(participant|attendee|student|user|account|member|person).*"
+      - ".*(preference|affiliation|political|party).*"
+      - ".*(body|payload|request\\.data|response\\.data).*"
+    blocked_values:
+      - "[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}"
+      - "(?i)bearer\\s+[A-Za-z0-9._~+/=-]{8,}"
+      - "eyJ[A-Za-z0-9_-]{8,}\\.[A-Za-z0-9_-]{8,}\\.[A-Za-z0-9_-]*"
+      - "[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
+    # `info` records only counts of removed keys, never their names or values.
+    summary: info
+
+  # Free-form error text is removed from span events before redaction runs.
+  transform/drop-free-form:
+    error_mode: ignore
+    trace_statements:
+      - delete_key(span.attributes, "exception.message")
+      - delete_key(span.attributes, "exception.stacktrace")
+      - delete_key(span.attributes, "db.query.text")
+      - delete_key(span.attributes, "db.statement")
+      - delete_key(span.attributes, "http.url")
+      - delete_key(span.attributes, "url.full")
+      - delete_key(span.attributes, "url.query")
+      - delete_key(span.attributes, "http.request.header.authorization")
+    log_statements:
+      - set(log.body, "[redacted]") where log.body != nil and IsString(log.body) and IsMatch(log.body, "(?i)(@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}|bearer\\s|password|token|cookie|secret)")
+
+  # Drop metric names outside the ForumKit/OpenTelemetry/runtime namespaces to bound cardinality.
+  filter/metric-names:
+    error_mode: ignore
+    metrics:
+      metric:
+        - 'not IsMatch(name, "^(forumkit_.*|process_.*|up|rpc\\.server\\..*|http\\.server\\..*|grpc\\..*)$")'
+
+  batch:
+    send_batch_size: 512
+    send_batch_max_size: 1024
+    timeout: 5s
+
+exporters:
+  otlp_grpc/tempo:
+    endpoint: tempo:4317
+    tls:
+      insecure: true # private container network only; host.yaml keeps the same loopback-only link
+    timeout: 10s
+    retry_on_failure:
+      enabled: true
+      initial_interval: 2s
+      max_interval: 30s
+      max_elapsed_time: 120s
+    sending_queue:
+      enabled: true
+      num_consumers: 2
+      queue_size: 2000
+      storage: file_storage/queue
+  # Prometheus' native OTLP receiver keeps the exporter's persistent queue (the remote-write exporter
+  # only supports an in-memory queue, which is outside the backup guarantee).
+  otlp_http/prometheus:
+    endpoint: http://prometheus:9090/api/v1/otlp
+    metrics_endpoint: http://prometheus:9090/api/v1/otlp/v1/metrics
+    timeout: 10s
+    retry_on_failure:
+      enabled: true
+      initial_interval: 2s
+      max_interval: 30s
+      max_elapsed_time: 120s
+    sending_queue:
+      enabled: true
+      num_consumers: 2
+      queue_size: 2000
+      storage: file_storage/queue
+  otlp_http/loki:
+    endpoint: http://loki:3100/otlp
+    timeout: 10s
+    retry_on_failure:
+      enabled: true
+      initial_interval: 2s
+      max_interval: 30s
+      max_elapsed_time: 120s
+    sending_queue:
+      enabled: true
+      num_consumers: 2
+      queue_size: 2000
+      storage: file_storage/queue
+
+service:
+  telemetry:
+    logs:
+      level: info
+      encoding: json
+    metrics:
+      readers:
+        - pull:
+            exporter:
+              prometheus:
+                host: 0.0.0.0
+                port: 8888
+  pipelines:
+    traces:
+      receivers: [otlp]
+      processors: [memory_limiter, transform/drop-free-form, redaction/allowlist, batch]
+      exporters: [otlp_grpc/tempo]
+    metrics:
+      receivers: [otlp, prometheus/core]
+      processors: [memory_limiter, filter/metric-names, redaction/allowlist, batch]
+      exporters: [otlp_http/prometheus]
+    logs:
+      receivers: [otlp]
+      processors: [memory_limiter, transform/drop-free-form, redaction/allowlist, batch]
+      exporters: [otlp_http/loki]

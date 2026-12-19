@@ -1,0 +1,47 @@
+apiVersion: 1
+prune: true
+datasources:
+  - name: ForumKit Prometheus
+    uid: forumkit-prometheus
+    type: prometheus
+    access: proxy
+    url: http://prometheus:9090
+    isDefault: true
+    editable: false
+    jsonData:
+      httpMethod: POST
+      timeInterval: 15s
+      manageAlerts: false
+      prometheusType: Prometheus
+      exemplarTraceIdDestinations:
+        - name: trace_id
+          datasourceUid: forumkit-tempo
+  - name: ForumKit Loki
+    uid: forumkit-loki
+    type: loki
+    access: proxy
+    url: http://loki:3100
+    editable: false
+    jsonData:
+      maxLines: 1000
+      timeout: 60
+  - name: ForumKit Tempo
+    uid: forumkit-tempo
+    type: tempo
+    access: proxy
+    url: http://tempo:3200
+    editable: false
+    jsonData:
+      nodeGraph:
+        enabled: false
+      tracesToLogsV2:
+        datasourceUid: forumkit-loki
+  - name: ForumKit Alertmanager
+    uid: forumkit-alertmanager
+    type: alertmanager
+    access: proxy
+    url: http://alertmanager:9093
+    editable: false
+    jsonData:
+      implementation: prometheus
+      handleGrafanaManagedAlerts: false

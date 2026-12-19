@@ -1,0 +1,32 @@
+# Production/staging host ingestion boundary: TLS 1.3 plus bearer-token authentication.
+# Certificates, private key and token are mounted from the host secret directory (never baked into an
+# image or archived). Add host-mtls.overlay.yaml to require client certificates as well.
+extensions:
+  bearertokenauth/ingest:
+    scheme: Bearer
+    filename: /run/secrets/o11y-ingest-token
+
+receivers:
+  otlp:
+    protocols:
+      grpc:
+        endpoint: 0.0.0.0:4317
+        max_recv_msg_size_mib: 4
+        auth:
+          authenticator: bearertokenauth/ingest
+        tls:
+          cert_file: /run/secrets/tls/server.crt
+          key_file: /run/secrets/tls/server.key
+          min_version: "1.3"
+      http:
+        endpoint: 0.0.0.0:4318
+        max_request_body_size: 4194304
+        auth:
+          authenticator: bearertokenauth/ingest
+        tls:
+          cert_file: /run/secrets/tls/server.crt
+          key_file: /run/secrets/tls/server.key
+          min_version: "1.3"
+
+service:
+  extensions: [health_check, file_storage/queue, bearertokenauth/ingest]

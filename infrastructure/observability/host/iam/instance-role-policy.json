@@ -1,0 +1,59 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "LokiTempoObjectsReadWriteNoVersionDelete",
+      "Effect": "Allow",
+      "Action": ["s3:GetObject", "s3:PutObject", "s3:ListBucket", "s3:GetBucketLocation", "s3:DeleteObject", "s3:AbortMultipartUpload", "s3:ListBucketMultipartUploads"],
+      "Resource": ["arn:aws:s3:::${loki_bucket}", "arn:aws:s3:::${loki_bucket}/*", "arn:aws:s3:::${tempo_bucket}", "arn:aws:s3:::${tempo_bucket}/*"]
+    },
+    {
+      "Sid": "NeverPermanentlyDeleteVersions",
+      "Effect": "Deny",
+      "Action": ["s3:DeleteObjectVersion", "s3:PutLifecycleConfiguration", "s3:PutBucketVersioning", "s3:PutBucketPolicy"],
+      "Resource": ["arn:aws:s3:::${loki_bucket}", "arn:aws:s3:::${loki_bucket}/*", "arn:aws:s3:::${tempo_bucket}", "arn:aws:s3:::${tempo_bucket}/*"]
+    },
+    {
+      "Sid": "ArchiveWriteNewReadOnly",
+      "Effect": "Allow",
+      "Action": ["s3:PutObject", "s3:GetObject", "s3:GetObjectVersion", "s3:ListBucket", "s3:ListBucketVersions", "s3:ListBucketMultipartUploads", "s3:AbortMultipartUpload"],
+      "Resource": ["arn:aws:s3:::${archive_bucket}", "arn:aws:s3:::${archive_bucket}/forumkit-o11y/${environment}/*"]
+    },
+    {
+      "Sid": "ArchiveNoDeleteFromTheHost",
+      "Effect": "Deny",
+      "Action": ["s3:DeleteObject", "s3:DeleteObjectVersion"],
+      "Resource": ["arn:aws:s3:::${archive_bucket}/*"]
+    },
+    {
+      "Sid": "KmsForTheEnvironmentKeysOnly",
+      "Effect": "Allow",
+      "Action": ["kms:GenerateDataKey", "kms:Decrypt", "kms:DescribeKey"],
+      "Resource": ["${loki_kms_key_arn}", "${tempo_kms_key_arn}", "${archive_kms_key_arn}"]
+    },
+    {
+      "Sid": "ReadNonSecretInterfaceParameters",
+      "Effect": "Allow",
+      "Action": ["ssm:GetParameter", "ssm:GetParametersByPath"],
+      "Resource": "arn:aws:ssm:eu-central-1:${account_id}:parameter/forumkit/${environment}/interfaces/*"
+    },
+    {
+      "Sid": "ReadOnlyTheFourHostSecrets",
+      "Effect": "Allow",
+      "Action": ["secretsmanager:GetSecretValue"],
+      "Resource": ["${ingest_token_secret_arn}", "${grafana_admin_secret_arn}", "${ingest_tls_cert_secret_arn}", "${ingest_tls_key_secret_arn}"]
+    },
+    {
+      "Sid": "ReadDesiredModeOnly",
+      "Effect": "Allow",
+      "Action": ["s3:GetObject"],
+      "Resource": "arn:aws:s3:::${control_bucket}/environment-control/${environment}.json"
+    },
+    {
+      "Sid": "InstanceOwnVolumeSnapshotsOnly",
+      "Effect": "Allow",
+      "Action": ["ec2:CreateSnapshot", "ec2:CreateTags"],
+      "Resource": ["arn:aws:ec2:eu-central-1:${account_id}:volume/${data_volume_id}", "arn:aws:ec2:eu-central-1:${account_id}:snapshot/*"]
+    }
+  ]
+}
