@@ -63,3 +63,12 @@ export function normalizeTicketInput(input: string): string | null {
 export function codeHint(code: string): string {
   return code.slice(-4);
 }
+
+/**
+ * Invitation link. The token sits in the URL fragment, which browsers never
+ * send to the server, so it cannot end up in access logs or Referer headers;
+ * the /einladung page removes it from the address bar before redeeming it.
+ */
+export function invitationLink(origin: string, code: string): string {
+  return `${origin}/einladung#${code}`;
+}

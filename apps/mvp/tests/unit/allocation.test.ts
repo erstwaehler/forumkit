@@ -37,10 +37,9 @@ function inputFromFixture(
     capacity,
   }));
   const participants = fixture.schools.flatMap((school) =>
-    Array.from({ length: fixture.participantsPerSchool }, (_, i) => ({
+    Array.from({ length: school.size }, (_, i) => ({
       id: `${school.code}-${String(i + 1).padStart(4, '0')}`,
       school: school.code,
-      market: school.marketSlot,
     })),
   );
   const prefs = syntheticPreferences(
@@ -56,7 +55,7 @@ function inputFromFixture(
     participants: participants.map((p) => ({
       id: p.id,
       preferences: prefs.get(p.id) ?? [],
-      blockedSlotIds: p.market ? [p.market] : [],
+      blockedSlotIds: [],
     })),
     assignmentCount: 2,
     seed,

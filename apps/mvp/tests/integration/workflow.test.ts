@@ -10,11 +10,13 @@ import { type AppServices, toResult } from '../../src/server/runtime.server';
 import type { SeedResult } from '../../src/server/seed.server';
 import {
   AccessService,
+  MAX_REDEMPTIONS,
   type ParticipantActor,
-  type ScannerActor,
+  type StaffActor,
 } from '../../src/server/services/access.server';
 import { AdmissionService } from '../../src/server/services/admission.server';
 import { AllocationService } from '../../src/server/services/allocation.server';
+import { MembershipService } from '../../src/server/services/membership.server';
 import { PreferenceService } from '../../src/server/services/preferences.server';
 import { RosterService } from '../../src/server/services/roster.server';
 import { EventService, type OrganizerActor } from '../../src/server/services/structure.server';
@@ -46,7 +48,7 @@ const participant = async (seeded: SeedResult, index: number): Promise<Participa
   if (!entry) throw new Error('missing participant');
   const { token } = await run(
     rt,
-    AccessService.use((s) => s.redeem('participant', entry.code)),
+    AccessService.use((s) => s.redeem(entry.code, 'participant')),
   );
   const actor = await run(
     rt,
@@ -56,18 +58,20 @@ const participant = async (seeded: SeedResult, index: number): Promise<Participa
   return actor;
 };
 
-const scanner = async (seeded: SeedResult): Promise<ScannerActor> => {
+const staff = async (seeded: SeedResult, kind: 'scanner' | 'infopoint'): Promise<StaffActor> => {
+  const raw = kind === 'scanner' ? seeded.scannerCode : seeded.infopointCode;
   const { token } = await run(
     rt,
-    AccessService.use((s) => s.redeem('scanner', groupCode(seeded.scannerCode ?? ''))),
+    AccessService.use((s) => s.redeem(groupCode(raw ?? ''), kind)),
   );
   const actor = await run(
     rt,
-    AccessService.use((s) => s.resolveScanner(token)),
+    AccessService.use((s) => s.resolveStaff(kind, token)),
   );
-  if (!actor) throw new Error('scanner not resolved');
+  if (!actor) throw new Error('staff session not resolved');
   return actor;
 };
+const scanner = (seeded: SeedResult) => staff(seeded, 'scanner');
 
 const eventVersion = async (eventId: string) =>
   (
@@ -95,8 +99,8 @@ beforeAll(async () => {
   await createUser(rt, 'orga-b');
   a = await seed(rt, variant(smallEvent, 'event-a', 12), 'orga-a');
   b = await seed(rt, variant(smallEvent, 'event-b', 6), 'orga-b');
-  orgA = { kind: 'organizer', userId: 'orga-a', eventId: a.eventId };
-  orgB = { kind: 'organizer', userId: 'orga-b', eventId: b.eventId };
+  orgA = { kind: 'organizer', userId: 'orga-a', eventId: a.eventId, role: 'owner' };
+  orgB = { kind: 'organizer', userId: 'orga-b', eventId: b.eventId, role: 'owner' };
 }, 60_000);
 
 afterAll(async () => {
@@ -104,19 +108,31 @@ afterAll(async () => {
 });
 
 describe('access and isolation', () => {
-  test('organizer membership is event-scoped', async () => {
+  test('organizer access is scoped to the own organization and events', async () => {
     expect(
       await run(
         rt,
-        EventService.use((s) => s.isOrganizer('orga-a', a.eventId)),
+        MembershipService.use((s) => s.access('orga-a', a.eventId)),
       ),
-    ).toBe(true);
+    ).toBe('owner');
     expect(
       await run(
         rt,
-        EventService.use((s) => s.isOrganizer('orga-a', b.eventId)),
+        MembershipService.use((s) => s.access('orga-a', b.eventId)),
       ),
-    ).toBe(false);
+    ).toBeNull();
+    const listed = await run(
+      rt,
+      MembershipService.use((s) => s.events('orga-a')),
+    );
+    expect(listed.map((e) => e.id)).toEqual([a.eventId]);
+    // By slug: another organization's event is "not found", same as a missing one.
+    expect(await code(MembershipService.use((s) => s.eventBySlug('orga-a', 'event-b')))).toBe(
+      'not_found',
+    );
+    expect(
+      await code(MembershipService.use((s) => s.eventBySlug('orga-a', 'does-not-exist'))),
+    ).toBe('not_found');
   });
 
   test('cross-event ids are rejected even with a valid organizer actor', async () => {
@@ -141,19 +157,18 @@ describe('access and isolation', () => {
     expect(after?.capacity).toBe(roomOfB.capacity);
   });
 
-  test('invitation codes: wrong kind, malformed, revoked and exhausted are rejected generically', async () => {
+  test('invitation links: wrong role, malformed, revoked and exhausted are rejected generically', async () => {
     const entry = a.participantCodes[5];
     if (!entry?.participantId) throw new Error('fixture');
-    expect(await code(AccessService.use((s) => s.redeem('scanner', entry.code)))).toBe(
+    expect(await code(AccessService.use((s) => s.redeem(entry.code, 'scanner')))).toBe(
       'invalid_input',
     );
-    expect(await code(AccessService.use((s) => s.redeem('participant', 'NOT-A-CODE')))).toBe(
-      'invalid_input',
-    );
-    const { token } = await run(
+    expect(await code(AccessService.use((s) => s.redeem('NOT-A-CODE')))).toBe('invalid_input');
+    const { token, kind } = await run(
       rt,
-      AccessService.use((s) => s.redeem('participant', entry.code.toLowerCase())),
+      AccessService.use((s) => s.redeem(entry.code.toLowerCase())),
     );
+    expect(kind).toBe('participant');
     expect(
       await run(
         rt,
@@ -171,18 +186,39 @@ describe('access and isolation', () => {
         AccessService.use((s) => s.resolveParticipant(token)),
       ),
     ).toBeNull();
-    expect(await code(AccessService.use((s) => s.redeem('participant', entry.code)))).toBe(
-      'invalid_input',
-    );
+    expect(await code(AccessService.use((s) => s.redeem(entry.code)))).toBe('invalid_input');
     if (!issued) throw new Error('not issued');
-    for (let i = 0; i < 10; i++)
+    for (let i = 0; i < MAX_REDEMPTIONS.participant; i++)
       await run(
         rt,
-        AccessService.use((s) => s.redeem('participant', issued.code)),
+        AccessService.use((s) => s.redeem(issued.code)),
       );
-    expect(await code(AccessService.use((s) => s.redeem('participant', issued.code)))).toBe(
-      'invalid_input',
+    expect(await code(AccessService.use((s) => s.redeem(issued.code)))).toBe('invalid_input');
+    // Revoking a person's link ends it and every session created from it.
+    const [again] = await run(
+      rt,
+      AccessService.use((s) => s.issueParticipantInvites(orgA, [entry.participantId ?? ''])),
     );
+    const fresh = await run(
+      rt,
+      AccessService.use((s) => s.redeem(again?.code ?? '')),
+    );
+    await run(
+      rt,
+      AccessService.use((s) => s.revokeParticipantInvites(orgA, entry.participantId ?? '')),
+    );
+    expect(
+      await run(
+        rt,
+        AccessService.use((s) => s.resolveParticipant(fresh.token)),
+      ),
+    ).toBeNull();
+    expect(await code(AccessService.use((s) => s.redeem(again?.code ?? '')))).toBe('invalid_input');
+    expect(
+      await code(
+        AccessService.use((s) => s.revokeParticipantInvites(orgB, entry.participantId ?? '')),
+      ),
+    ).toBe('not_found');
     // Other organizers cannot issue for this participant.
     expect(
       await code(
@@ -202,8 +238,9 @@ describe('access and isolation', () => {
       rt,
       PreferenceService.use((s) => s.view(p1)),
     );
-    expect(v0.participantLabel).toBe(a.participantCodes[0]?.label ?? '');
-    expect(v1.participantLabel).toBe(a.participantCodes[1]?.label ?? '');
+    // Names are not collected by default: participants are shown by reference.
+    expect(v0.participantLabel).toBe(a.participantCodes[0]?.ref ?? '');
+    expect(v1.participantLabel).toBe(a.participantCodes[1]?.ref ?? '');
     expect(JSON.stringify(v0)).not.toContain(a.participantCodes[1]?.ref ?? '##');
   });
 });
@@ -260,7 +297,7 @@ describe('preferences', () => {
       }),
     );
     expect(stats.submitted).toBe(submittedInDb ?? -1);
-    expect(stats.participants).toBe(48);
+    expect(stats.participants).toBe(smallEvent.schools.length * 12);
     const firstChoices = stats.topics.reduce((sum, t) => sum + (t.byRank[0] ?? 0), 0);
     expect(firstChoices).toBe(stats.submitted);
   });
@@ -274,8 +311,14 @@ describe('roster import', () => {
         RosterService.use((s) => s.list(a.eventId, '', 0)),
       )
     ).total;
-    const bad =
-      'schule,referenz,anzeigename\nNORD,X-1,Gut\nNOPE,X-2,Unbekannte Schule\nNORD,X-1,Doppelt\nNORD,,=CMD()\n';
+    const bad = 'schule,referenz\nATHE,X-1\nNOPE,X-2\nATHE,X-1\nATHE,=CMD()\n';
+    // Names are not collected by default: a name column is refused outright.
+    const named = await run(
+      rt,
+      RosterService.use((s) => s.preview(a.eventId, 'schule,referenz,name\nATHE,N-1,Name\n')),
+    );
+    expect(named.validRows).toBe(0);
+    expect(named.errors[0]?.line).toBe(1);
     const preview = await run(
       rt,
       RosterService.use((s) => s.preview(a.eventId, bad)),
@@ -294,11 +337,11 @@ describe('roster import', () => {
     expect(
       await run(
         rt,
-        RosterService.use((s) => s.commit(orgA, rosterTemplate)),
+        RosterService.use((s) => s.commit(orgA, rosterTemplate(false))),
       ),
     ).toEqual({ inserted: 2 });
     // Re-importing the same explicit reference is detected as a duplicate.
-    expect(await code(RosterService.use((s) => s.commit(orgA, rosterTemplate)))).toBe(
+    expect(await code(RosterService.use((s) => s.commit(orgA, rosterTemplate(false))))).toBe(
       'invalid_input',
     );
     expect(await code(RosterService.use((s) => s.preview(a.eventId, 'x'.repeat(600_000))))).toBe(
@@ -524,7 +567,7 @@ describe('schedule, pass and admission', () => {
     const results = await Promise.all(Array.from({ length: 8 }, () => run(rt, doScan(payload))));
     expect(results.filter((r) => r.status === 'admitted')).toHaveLength(1);
     expect(results.filter((r) => r.status === 'already_admitted')).toHaveLength(7);
-    expect(results[0]?.participant?.label).toBe(a.participantCodes[4]?.label ?? '');
+    expect(results[0]?.participant?.label).toBe(a.participantCodes[4]?.ref ?? '');
     // Manual entry of the grouped display code works the same way.
     expect((await run(rt, doScan(pass.displayCode ?? '', 'manual'))).status).toBe(
       'already_admitted',
@@ -573,7 +616,12 @@ describe('schedule, pass and admission', () => {
     // Event C goes all the way to admission; event A's ticket must be "wrong_event" there.
     await createUser(rt, 'orga-c');
     const c = await seed(rt, variant(smallEvent, 'event-c', 4), 'orga-c');
-    const orgC: OrganizerActor = { kind: 'organizer', userId: 'orga-c', eventId: c.eventId };
+    const orgC: OrganizerActor = {
+      kind: 'organizer',
+      userId: 'orga-c',
+      eventId: c.eventId,
+      role: 'owner',
+    };
     await setPhase(orgC, 'preferences_closed');
     const { runId } = await run(
       rt,

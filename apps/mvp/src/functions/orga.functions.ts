@@ -1,25 +1,30 @@
 /**
  * Organizer server functions. Each handler authenticates via Better Auth,
- * re-checks event membership on the server and validates input with Schema.
+ * re-checks access to the named event on the server (organization owner or
+ * event member) and validates input with Schema. Reads use `organizerReads`
+ * (archived events stay readable); writes use `organizerFor`, which refuses
+ * archived events.
  */
 import { createServerFn } from '@tanstack/react-start';
-import { setCookie } from '@tanstack/react-start/server';
-import { Effect, type Schema } from 'effect';
+import { Effect, Schema } from 'effect';
+import { invitationLink } from '../domain/codes';
+import { toCsv } from '../domain/csv';
 import * as I from '../domain/inputs';
 import { getConfig } from '../server/config.server';
 import {
-  cookieOptions,
-  currentOrganizer,
   decode,
-  EVENT_COOKIE,
-  organizerContext,
   organizerFor,
+  organizerReads,
+  organizerSession,
+  organizerUserId,
+  rateLimit,
 } from '../server/context.server';
 import { admissionAction, structureMutation } from '../server/handlers.server';
 import { runAction } from '../server/runtime.server';
 import { AccessService } from '../server/services/access.server';
 import { AdmissionService } from '../server/services/admission.server';
 import { AllocationService } from '../server/services/allocation.server';
+import { MembershipService } from '../server/services/membership.server';
 import { PreferenceService } from '../server/services/preferences.server';
 import { RosterService } from '../server/services/roster.server';
 import { EventService } from '../server/services/structure.server';
@@ -29,22 +34,26 @@ const typed =
   <T>() =>
   (data: T) =>
     data;
+const origin = () => getConfig().baseUrl.origin;
 
-/* ---------- context & event ---------- */
+/* ---------- session, events, team ---------- */
 
-export const getOrgaContext = createServerFn({ method: 'GET' }).handler(() =>
-  runAction(organizerContext),
+export const getOrgaSession = createServerFn({ method: 'GET' }).handler(() =>
+  runAction(organizerSession),
 );
 
-export const selectEvent = createServerFn({ method: 'POST' })
-  .validator(typed<In<typeof I.SelectEventInput>>())
+/** Session plus the event addressed by its slug (not found when not accessible). */
+export const getEventContext = createServerFn({ method: 'GET' })
+  .validator(typed<In<typeof I.EventSlugInput>>())
   .handler(({ data }) =>
     runAction(
       Effect.gen(function* () {
-        const input = yield* decode(I.SelectEventInput, data);
-        yield* organizerFor(input.eventId);
-        setCookie(EVENT_COOKIE, input.eventId, cookieOptions(60 * 60 * 24 * 30));
-        return input.eventId;
+        const input = yield* decode(I.EventSlugInput, data);
+        const session = yield* organizerSession;
+        const event = yield* MembershipService.use((s) =>
+          s.eventBySlug(session.user.id, input.slug),
+        );
+        return { ...session, event };
       }),
     ),
   );
@@ -55,32 +64,106 @@ export const createEvent = createServerFn({ method: 'POST' })
     runAction(
       Effect.gen(function* () {
         const input = yield* decode(I.CreateEventInput, data);
-        const ctx = yield* organizerContext;
-        const event = yield* EventService.use((s) => s.createEvent(ctx.user.id, input));
-        setCookie(EVENT_COOKIE, event.id, cookieOptions(60 * 60 * 24 * 30));
-        return event;
+        const userId = yield* organizerUserId;
+        return yield* MembershipService.use((s) => s.createEvent(userId, input));
       }),
     ),
   );
 
-export const getOverview = createServerFn({ method: 'GET' }).handler(() =>
-  runAction(
-    Effect.gen(function* () {
-      const actor = yield* currentOrganizer;
-      const overview = yield* EventService.use((s) => s.overview(actor.eventId));
-      const stats = yield* PreferenceService.use((s) => s.stats(actor.eventId));
-      return { overview, stats };
-    }),
-  ),
-);
-
-export const getStructure = createServerFn({ method: 'GET' }).handler(() =>
-  runAction(
-    Effect.flatMap(currentOrganizer, (actor) =>
-      EventService.use((s) => s.structure(actor.eventId)),
+export const setEventArchived = createServerFn({ method: 'POST' })
+  .validator(typed<In<typeof I.ArchiveEventInput>>())
+  .handler(({ data }) =>
+    runAction(
+      Effect.gen(function* () {
+        const input = yield* decode(I.ArchiveEventInput, data);
+        const actor = yield* organizerReads(input.eventId);
+        yield* MembershipService.use((s) => s.setArchived(actor, input.version, input.archived));
+        return true;
+      }),
     ),
-  ),
-);
+  );
+
+export const deleteEvent = createServerFn({ method: 'POST' })
+  .validator(typed<In<typeof I.DeleteEventInput>>())
+  .handler(({ data }) =>
+    runAction(
+      Effect.gen(function* () {
+        const input = yield* decode(I.DeleteEventInput, data);
+        const actor = yield* organizerReads(input.eventId);
+        yield* MembershipService.use((s) => s.deleteEvent(actor, input.confirmSlug));
+        return true;
+      }),
+    ),
+  );
+
+export const getTeam = createServerFn({ method: 'GET' })
+  .validator(typed<In<typeof I.EventId>>())
+  .handler(({ data }) =>
+    runAction(
+      Effect.gen(function* () {
+        const input = yield* decode(I.EventId, data);
+        const actor = yield* organizerReads(input.eventId);
+        const members = yield* MembershipService.use((s) => s.team(input.eventId));
+        return { members, canManage: actor.role === 'owner', me: actor.userId };
+      }),
+    ),
+  );
+
+export const addMember = createServerFn({ method: 'POST' })
+  .validator(typed<In<typeof I.MemberInput>>())
+  .handler(({ data }) =>
+    runAction(
+      Effect.gen(function* () {
+        const input = yield* decode(I.MemberInput, data);
+        const actor = yield* organizerFor(input.eventId);
+        return yield* MembershipService.use((s) => s.addMember(actor, input.email));
+      }),
+    ),
+  );
+
+export const removeMember = createServerFn({ method: 'POST' })
+  .validator(typed<In<typeof I.RemoveMemberInput>>())
+  .handler(({ data }) =>
+    runAction(
+      Effect.gen(function* () {
+        const input = yield* decode(I.RemoveMemberInput, data);
+        const actor = yield* organizerFor(input.eventId);
+        yield* MembershipService.use((s) => s.removeMember(actor, input.userId));
+        return true;
+      }),
+    ),
+  );
+
+/* ---------- event structure ---------- */
+
+export const getOverview = createServerFn({ method: 'GET' })
+  .validator(typed<In<typeof I.EventId>>())
+  .handler(({ data }) =>
+    runAction(
+      Effect.gen(function* () {
+        const input = yield* decode(I.EventId, data);
+        yield* organizerReads(input.eventId);
+        const [overview, stats, structure] = yield* Effect.all([
+          EventService.use((s) => s.overview(input.eventId)),
+          PreferenceService.use((s) => s.stats(input.eventId)),
+          EventService.use((s) => s.structure(input.eventId)),
+        ]);
+        return { overview, stats, schools: structure.schools };
+      }),
+    ),
+  );
+
+export const getStructure = createServerFn({ method: 'GET' })
+  .validator(typed<In<typeof I.EventId>>())
+  .handler(({ data }) =>
+    runAction(
+      Effect.gen(function* () {
+        const input = yield* decode(I.EventId, data);
+        yield* organizerReads(input.eventId);
+        return yield* EventService.use((s) => s.structure(input.eventId));
+      }),
+    ),
+  );
 
 export const updateEvent = createServerFn({ method: 'POST' })
   .validator(typed<In<typeof I.UpdateEventInput>>())
@@ -130,19 +213,19 @@ export const deleteEntity = createServerFn({ method: 'POST' })
   .validator(typed<In<typeof I.DeleteInput>>())
   .handler(({ data }) => structureMutation(I.DeleteInput, data, (s, a, i) => s.deleteEntity(a, i)));
 
-/* ---------- roster & invitations ---------- */
+/* ---------- roster & invitation links ---------- */
 
 export const listParticipants = createServerFn({ method: 'GET' })
-  .validator(typed<{ search: string; offset: number }>())
+  .validator(typed<In<typeof I.ParticipantListInput>>())
   .handler(({ data }) =>
     runAction(
       Effect.gen(function* () {
-        const actor = yield* currentOrganizer;
-        const input = yield* decode(I.ParticipantListInput, { ...data, eventId: actor.eventId });
+        const input = yield* decode(I.ParticipantListInput, data);
+        yield* organizerReads(input.eventId);
         const page = yield* RosterService.use((s) =>
-          s.list(actor.eventId, input.search, input.offset),
+          s.list(input.eventId, input.search, input.offset),
         );
-        const structure = yield* EventService.use((s) => s.structure(actor.eventId));
+        const structure = yield* EventService.use((s) => s.structure(input.eventId));
         return { page, event: structure.event, schools: structure.schools };
       }),
     ),
@@ -184,17 +267,92 @@ export const generateParticipants = createServerFn({ method: 'POST' })
     ),
   );
 
-/** Codes are returned exactly once, to the issuing organizer; only digests are stored. */
-export const issueInvites = createServerFn({ method: 'POST' })
-  .validator(typed<In<typeof I.IssueInvitesInput>>())
+/** A new link for one person; the previous link and its sessions stop working. */
+export const issueParticipantLink = createServerFn({ method: 'POST' })
+  .validator(typed<In<typeof I.ParticipantInviteInput>>())
   .handler(({ data }) =>
     runAction(
       Effect.gen(function* () {
-        const input = yield* decode(I.IssueInvitesInput, data);
+        const input = yield* decode(I.ParticipantInviteInput, data);
         const actor = yield* organizerFor(input.eventId);
-        return yield* AccessService.use((s) =>
-          s.issueParticipantInvites(actor, input.participantIds),
+        const [issued] = yield* AccessService.use((s) =>
+          s.issueParticipantInvites(actor, [input.participantId]),
         );
+        return { ref: issued?.ref ?? '', link: invitationLink(origin(), issued?.code ?? '') };
+      }),
+    ),
+  );
+
+export const revokeParticipantLink = createServerFn({ method: 'POST' })
+  .validator(typed<In<typeof I.ParticipantInviteInput>>())
+  .handler(({ data }) =>
+    runAction(
+      Effect.gen(function* () {
+        const input = yield* decode(I.ParticipantInviteInput, data);
+        const actor = yield* organizerFor(input.eventId);
+        yield* AccessService.use((s) => s.revokeParticipantInvites(actor, input.participantId));
+        return true;
+      }),
+    ),
+  );
+
+/**
+ * Bulk links as CSV, returned once to the requesting organizer. Only digests
+ * are stored, so an export always issues fresh links (scope "missing": people
+ * without a usable link; "all": replaces every link).
+ */
+export const exportParticipantLinks = createServerFn({ method: 'POST' })
+  .validator(typed<In<typeof I.IssueLinksInput>>())
+  .handler(({ data }) =>
+    runAction(
+      Effect.gen(function* () {
+        const input = yield* decode(I.IssueLinksInput, data);
+        const actor = yield* organizerFor(input.eventId);
+        yield* rateLimit('link-export', 10, 60_000, actor.userId);
+        const structure = yield* EventService.use((s) => s.structure(input.eventId));
+        const issued = yield* AccessService.use((s) =>
+          s.issueParticipantInvites(actor, input.scope),
+        );
+        const names = structure.event.collectNames;
+        const header = names ? ['referenz', 'name', 'link'] : ['referenz', 'link'];
+        const rows = issued.map((i) => {
+          const link = invitationLink(origin(), i.code);
+          return names ? [i.ref, i.label, link] : [i.ref, link];
+        });
+        return {
+          count: issued.length,
+          filename: `einladungslinks-${structure.event.slug}.csv`,
+          csv: toCsv([header, ...rows]),
+        };
+      }),
+    ),
+  );
+
+export const getAccessLinks = createServerFn({ method: 'GET' })
+  .validator(typed<In<typeof I.EventId>>())
+  .handler(({ data }) =>
+    runAction(
+      Effect.gen(function* () {
+        const input = yield* decode(I.EventId, data);
+        yield* organizerReads(input.eventId);
+        const invites = yield* AccessService.use((s) => s.listStaffInvites(input.eventId));
+        const event = (yield* EventService.use((s) => s.structure(input.eventId))).event;
+        return { event, invites };
+      }),
+    ),
+  );
+
+export const issueStaffLink = createServerFn({ method: 'POST' })
+  .validator(typed<In<typeof I.StaffInviteInput>>())
+  .handler(({ data }) =>
+    runAction(
+      Effect.gen(function* () {
+        const input = yield* decode(I.StaffInviteInput, data);
+        const actor = yield* organizerFor(input.eventId);
+        const issued = yield* AccessService.use((s) =>
+          s.issueStaffInvite(actor, input.kind, input.label),
+        );
+        return { label: issued.label, link: invitationLink(origin(), issued.code) };
       }),
     ),
   );
@@ -212,32 +370,23 @@ export const revokeInvitation = createServerFn({ method: 'POST' })
     ),
   );
 
-export const issueScannerInvite = createServerFn({ method: 'POST' })
-  .validator(typed<In<typeof I.ScannerInviteInput>>())
-  .handler(({ data }) =>
-    runAction(
-      Effect.gen(function* () {
-        const input = yield* decode(I.ScannerInviteInput, data);
-        const actor = yield* organizerFor(input.eventId);
-        return yield* AccessService.use((s) => s.issueScannerInvite(actor, input.label));
-      }),
-    ),
-  );
-
 /* ---------- allocation ---------- */
 
+const AllocationQuery = Schema.Struct({ eventId: I.Uuid, runId: Schema.NullOr(I.Uuid) });
+
 export const getAllocation = createServerFn({ method: 'GET' })
-  .validator(typed<{ runId: string | null }>())
+  .validator(typed<In<typeof AllocationQuery>>())
   .handler(({ data }) =>
     runAction(
       Effect.gen(function* () {
-        const actor = yield* currentOrganizer;
-        const overview = yield* EventService.use((s) => s.overview(actor.eventId));
-        const stats = yield* PreferenceService.use((s) => s.stats(actor.eventId));
-        const runs = yield* AllocationService.use((s) => s.runs(actor.eventId));
-        const selected = runs.find((r) => r.id === data.runId) ?? runs[0];
+        const input = yield* decode(AllocationQuery, data);
+        yield* organizerReads(input.eventId);
+        const overview = yield* EventService.use((s) => s.overview(input.eventId));
+        const stats = yield* PreferenceService.use((s) => s.stats(input.eventId));
+        const runs = yield* AllocationService.use((s) => s.runs(input.eventId));
+        const selected = runs.find((r) => r.id === input.runId) ?? runs[0];
         const detail = selected
-          ? yield* AllocationService.use((s) => s.detail(actor.eventId, selected.id))
+          ? yield* AllocationService.use((s) => s.detail(input.eventId, selected.id))
           : null;
         return { event: overview.event, stats, runs, detail };
       }),
@@ -256,19 +405,21 @@ export const generateRun = createServerFn({ method: 'POST' })
     ),
   );
 
+const PlanQuery = Schema.Struct({
+  eventId: I.Uuid,
+  runId: I.Uuid,
+  ref: I.ParticipantRefInput.fields.ref,
+});
+
 export const getParticipantPlan = createServerFn({ method: 'GET' })
-  .validator(typed<{ runId: string; ref: string }>())
+  .validator(typed<In<typeof PlanQuery>>())
   .handler(({ data }) =>
     runAction(
       Effect.gen(function* () {
-        const actor = yield* currentOrganizer;
-        const input = yield* decode(I.ParticipantRefInput, {
-          eventId: actor.eventId,
-          ref: data.ref,
-        });
-        const run = yield* decode(I.RunInput, { eventId: actor.eventId, runId: data.runId });
+        const input = yield* decode(PlanQuery, data);
+        yield* organizerReads(input.eventId);
         return yield* AllocationService.use((s) =>
-          s.participantPlan(actor.eventId, run.runId, input.ref),
+          s.participantPlan(input.eventId, input.runId, input.ref),
         );
       }),
     ),
@@ -330,7 +481,7 @@ export const exportRun = createServerFn({ method: 'POST' })
     runAction(
       Effect.gen(function* () {
         const input = yield* decode(I.RunInput, { eventId: data.eventId, runId: data.runId });
-        yield* organizerFor(input.eventId);
+        yield* organizerReads(input.eventId);
         const kind = data.kind === 'summary' ? 'summary' : 'sessions';
         return yield* AllocationService.use((s) => s.exportCsv(input.eventId, input.runId, kind));
       }),
@@ -339,34 +490,28 @@ export const exportRun = createServerFn({ method: 'POST' })
 
 /* ---------- admission ---------- */
 
-export const getAdmission = createServerFn({ method: 'GET' }).handler(() =>
-  runAction(
-    Effect.gen(function* () {
-      const actor = yield* currentOrganizer;
-      const overview = yield* EventService.use((s) => s.overview(actor.eventId));
-      const admission = yield* AdmissionService.use((s) => s.overview(actor.eventId));
-      const scanners = yield* AccessService.use((s) => s.listScannerInvites(actor.eventId));
-      return {
-        event: overview.event,
-        admission,
-        scanners,
-        scanUrl: `${getConfig().baseUrl.origin}/scan`,
-      };
-    }),
-  ),
-);
-
-export const lookupAdmission = createServerFn({ method: 'GET' })
-  .validator(typed<{ ref: string }>())
+export const getAdmission = createServerFn({ method: 'GET' })
+  .validator(typed<In<typeof I.EventId>>())
   .handler(({ data }) =>
     runAction(
       Effect.gen(function* () {
-        const actor = yield* currentOrganizer;
-        const input = yield* decode(I.ParticipantRefInput, {
-          eventId: actor.eventId,
-          ref: data.ref,
-        });
-        return yield* AdmissionService.use((s) => s.lookup(actor.eventId, input.ref));
+        const input = yield* decode(I.EventId, data);
+        yield* organizerReads(input.eventId);
+        const overview = yield* EventService.use((s) => s.overview(input.eventId));
+        const admission = yield* AdmissionService.use((s) => s.overview(input.eventId));
+        return { event: overview.event, admission };
+      }),
+    ),
+  );
+
+export const lookupAdmission = createServerFn({ method: 'GET' })
+  .validator(typed<In<typeof I.ParticipantRefInput>>())
+  .handler(({ data }) =>
+    runAction(
+      Effect.gen(function* () {
+        const input = yield* decode(I.ParticipantRefInput, data);
+        yield* organizerReads(input.eventId);
+        return yield* AdmissionService.use((s) => s.lookup(input.eventId, input.ref));
       }),
     ),
   );

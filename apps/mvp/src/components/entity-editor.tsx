@@ -1,11 +1,15 @@
 /**
- * Generic table + form editor for event structure entities. Validation happens
- * on the server; the form only reflects server messages.
+ * Table + dialog editor for event structure entities (schools, topics, rooms,
+ * time slots, sessions). Validation happens on the server; the dialog shows
+ * the server's message. Deletes are confirmed.
  */
-import { type FormEvent, type ReactNode, useRef, useState } from 'react';
+import { Pencil, Plus, Trash2 } from 'lucide-react';
+import { type FormEvent, type ReactNode, useState } from 'react';
 import type { ActionResult } from '../domain/errors';
 import { useAction } from '../lib/actions';
-import { Button, Field, Input, Notice, Panel, Select, Textarea } from './ui';
+import { cn } from '../lib/cn';
+import { Choice, ConfirmDialog, Dialog, DialogContent } from './overlay';
+import { Button, Field, Input, Notice, Panel, Textarea } from './ui';
 
 export interface FieldSpec {
   readonly name: string;
@@ -15,17 +19,23 @@ export interface FieldSpec {
   readonly hint?: string;
   readonly required?: boolean;
   readonly maxLength?: number;
+  /** Compact secondary field (e.g. a short code) next to the main field. */
+  readonly narrow?: boolean;
+  readonly placeholder?: string;
+  readonly className?: string;
 }
 
 export interface Column<T> {
   readonly header: string;
   readonly cell: (row: T) => ReactNode;
   readonly numeric?: boolean;
+  /** Secondary columns are hidden on narrow screens. */
+  readonly secondary?: boolean;
 }
 
 interface Props<T extends { id: string }> {
   readonly title: string;
-  readonly description?: ReactNode;
+  readonly description?: ReactNode | undefined;
   readonly rows: ReadonlyArray<T>;
   readonly columns: ReadonlyArray<Column<T>>;
   readonly fields: ReadonlyArray<FieldSpec>;
@@ -36,36 +46,22 @@ interface Props<T extends { id: string }> {
   ) => Promise<ActionResult<unknown>>;
   readonly onDelete: (row: T) => Promise<ActionResult<unknown>>;
   readonly editable: boolean;
-  readonly lockedReason?: string;
+  readonly lockedReason?: string | undefined;
   readonly rowLabel: (row: T) => string;
   readonly addLabel: string;
+  readonly empty?: ReactNode;
 }
 
 export function EntityEditor<T extends { id: string }>(props: Props<T>) {
   const [editing, setEditing] = useState<T | 'new' | null>(null);
   const [saved, setSaved] = useState<string | null>(null);
-  const action = useAction();
-  const formRef = useRef<HTMLFormElement>(null);
-  const current = editing === 'new' ? null : editing;
-  const values = props.toValues(current);
+  const del = useAction();
 
-  async function submit(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    const form = new FormData(event.currentTarget);
-    const next: Record<string, string> = {};
-    for (const field of props.fields) next[field.name] = String(form.get(field.name) ?? '');
-    const ok = await action.run(() => props.onSave(current?.id ?? null, next));
-    if (ok !== null) {
-      setSaved(current ? 'Änderungen gespeichert.' : 'Eintrag angelegt.');
-      setEditing(null);
-    }
-  }
-
-  async function remove(row: T) {
-    if (!window.confirm(`„${props.rowLabel(row)}“ wirklich löschen?`)) return;
-    const ok = await action.run(() => props.onDelete(row));
-    if (ok !== null) setSaved('Eintrag gelöscht.');
-  }
+  const open = (row: T | 'new') => {
+    setSaved(null);
+    del.reset();
+    setEditing(row);
+  };
 
   return (
     <Panel
@@ -73,13 +69,8 @@ export function EntityEditor<T extends { id: string }>(props: Props<T>) {
       description={props.description}
       actions={
         props.editable ? (
-          <Button
-            onClick={() => {
-              setSaved(null);
-              action.reset();
-              setEditing('new');
-            }}
-          >
+          <Button onClick={() => open('new')}>
+            <Plus className="size-4" aria-hidden="true" />
             {props.addLabel}
           </Button>
         ) : null
@@ -95,81 +86,35 @@ export function EntityEditor<T extends { id: string }>(props: Props<T>) {
           <Notice tone="ok">{saved}</Notice>
         </div>
       ) : null}
-      {action.error && !editing ? (
+      {del.error ? (
         <div className="mb-4">
-          <Notice tone="danger">{action.error}</Notice>
+          <Notice tone="danger">{del.error}</Notice>
         </div>
       ) : null}
       {editing ? (
-        <form
-          ref={formRef}
-          key={current?.id ?? 'new'}
-          onSubmit={submit}
-          className="mb-6 grid gap-4 rounded-md border border-rule-strong bg-paper p-4 sm:grid-cols-2"
-          aria-label={current ? `${props.rowLabel(current)} bearbeiten` : props.addLabel}
-        >
-          {props.fields.map((field) => (
-            <Field
-              key={field.name}
-              label={field.label}
-              hint={field.hint}
-              className={field.type === 'textarea' ? 'sm:col-span-2' : undefined}
-            >
-              {(p) =>
-                field.type === 'select' ? (
-                  <Select {...p} name={field.name} defaultValue={values[field.name] ?? ''}>
-                    {(field.options ?? []).map((o) => (
-                      <option key={o.value} value={o.value}>
-                        {o.label}
-                      </option>
-                    ))}
-                  </Select>
-                ) : field.type === 'textarea' ? (
-                  <Textarea
-                    {...p}
-                    name={field.name}
-                    defaultValue={values[field.name] ?? ''}
-                    maxLength={field.maxLength}
-                    className="font-sans"
-                  />
-                ) : (
-                  <Input
-                    {...p}
-                    name={field.name}
-                    type={field.type ?? 'text'}
-                    defaultValue={values[field.name] ?? ''}
-                    required={field.required ?? true}
-                    maxLength={field.maxLength}
-                    {...(field.type === 'number' ? { min: 1, inputMode: 'numeric' as const } : {})}
-                  />
-                )
-              }
-            </Field>
-          ))}
-          {action.error ? (
-            <div className="sm:col-span-2">
-              <Notice tone="danger">{action.error}</Notice>
-            </div>
-          ) : null}
-          <div className="flex gap-2 sm:col-span-2">
-            <Button type="submit" busy={action.busy}>
-              Speichern
-            </Button>
-            <Button variant="secondary" onClick={() => setEditing(null)}>
-              Abbrechen
-            </Button>
-          </div>
-        </form>
+        <EditDialog
+          {...props}
+          row={editing === 'new' ? null : editing}
+          onClose={() => setEditing(null)}
+          onSaved={(text) => {
+            setSaved(text);
+            setEditing(null);
+          }}
+        />
       ) : null}
       {props.rows.length === 0 ? (
-        <p className="text-sm text-muted">Noch keine Einträge.</p>
+        <div className="text-sm text-muted">{props.empty ?? 'Noch keine Einträge.'}</div>
       ) : (
         <div className="overflow-x-auto">
           <table className="fk-table">
             <thead>
               <tr>
                 {props.columns.map((c) => (
-                  <th key={c.header} scope="col" className={c.numeric ? 'num' : undefined}>
+                  <th
+                    key={c.header}
+                    scope="col"
+                    className={cn(c.numeric && 'num', c.secondary && 'hidden sm:table-cell')}
+                  >
                     {c.header}
                   </th>
                 ))}
@@ -184,33 +129,47 @@ export function EntityEditor<T extends { id: string }>(props: Props<T>) {
               {props.rows.map((row) => (
                 <tr key={row.id}>
                   {props.columns.map((c) => (
-                    <td key={c.header} className={c.numeric ? 'num' : undefined}>
+                    <td
+                      key={c.header}
+                      className={cn(c.numeric && 'num', c.secondary && 'hidden sm:table-cell')}
+                    >
                       {c.cell(row)}
                     </td>
                   ))}
                   {props.editable ? (
                     <td className="whitespace-nowrap text-right">
                       <Button
-                        size="sm"
+                        size="icon"
                         variant="ghost"
                         aria-label={`${props.rowLabel(row)} bearbeiten`}
-                        onClick={() => {
-                          setSaved(null);
-                          action.reset();
-                          setEditing(row);
+                        title="Bearbeiten"
+                        onClick={() => open(row)}
+                      >
+                        <Pencil className="size-4" aria-hidden="true" />
+                      </Button>
+                      <ConfirmDialog
+                        trigger={
+                          <Button
+                            size="icon"
+                            variant="ghost"
+                            className="text-danger"
+                            aria-label={`${props.rowLabel(row)} löschen`}
+                            title="Löschen"
+                          >
+                            <Trash2 className="size-4" aria-hidden="true" />
+                          </Button>
+                        }
+                        title={`„${props.rowLabel(row)}“ löschen?`}
+                        description="Das lässt sich nicht rückgängig machen."
+                        confirmLabel="Löschen"
+                        busy={del.busy}
+                        error={del.error}
+                        onConfirm={async () => {
+                          const ok = await del.run(() => props.onDelete(row));
+                          if (ok !== null) setSaved('Eintrag gelöscht.');
+                          return ok !== null;
                         }}
-                      >
-                        Bearbeiten
-                      </Button>
-                      <Button
-                        size="sm"
-                        variant="ghost"
-                        className="text-danger"
-                        aria-label={`${props.rowLabel(row)} löschen`}
-                        onClick={() => void remove(row)}
-                      >
-                        Löschen
-                      </Button>
+                      />
                     </td>
                   ) : null}
                 </tr>
@@ -220,5 +179,103 @@ export function EntityEditor<T extends { id: string }>(props: Props<T>) {
         </div>
       )}
     </Panel>
+  );
+}
+
+function EditDialog<T extends { id: string }>(
+  props: Props<T> & { row: T | null; onClose: () => void; onSaved: (text: string) => void },
+) {
+  const action = useAction();
+  const initial = props.toValues(props.row);
+  const [choices, setChoices] = useState<Record<string, string>>(() =>
+    Object.fromEntries(
+      props.fields.filter((f) => f.type === 'select').map((f) => [f.name, initial[f.name] ?? '']),
+    ),
+  );
+
+  async function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const form = new FormData(event.currentTarget);
+    const next: Record<string, string> = {};
+    for (const field of props.fields) {
+      next[field.name] =
+        field.type === 'select' ? (choices[field.name] ?? '') : String(form.get(field.name) ?? '');
+    }
+    const ok = await action.run(() => props.onSave(props.row?.id ?? null, next));
+    if (ok !== null) props.onSaved(props.row ? 'Änderungen gespeichert.' : 'Eintrag angelegt.');
+  }
+
+  return (
+    <Dialog open onOpenChange={(open) => (open ? undefined : props.onClose())}>
+      <DialogContent
+        title={props.row ? `${props.rowLabel(props.row)} bearbeiten` : props.addLabel}
+        wide={props.fields.length > 3}
+      >
+        <form onSubmit={submit} className="grid gap-4 sm:grid-cols-4">
+          {props.fields.map((field) => (
+            <Field
+              key={field.name}
+              label={field.label}
+              hint={field.hint}
+              className={cn(
+                field.narrow
+                  ? 'sm:col-span-1'
+                  : field.type !== 'textarea' && props.fields.some((f) => f.narrow)
+                    ? 'sm:col-span-3'
+                    : 'sm:col-span-4',
+                field.className,
+              )}
+            >
+              {(p) =>
+                field.type === 'select' ? (
+                  <Choice
+                    {...p}
+                    value={choices[field.name] ?? ''}
+                    onValueChange={(v) => setChoices((c) => ({ ...c, [field.name]: v }))}
+                    options={(field.options ?? []).filter((o) => o.value !== '')}
+                    {...((field.options ?? []).some((o) => o.value === '')
+                      ? { allowEmpty: field.options?.find((o) => o.value === '')?.label ?? '–' }
+                      : {})}
+                  />
+                ) : field.type === 'textarea' ? (
+                  <Textarea
+                    {...p}
+                    name={field.name}
+                    defaultValue={initial[field.name] ?? ''}
+                    maxLength={field.maxLength}
+                    className="font-sans"
+                  />
+                ) : (
+                  <Input
+                    {...p}
+                    name={field.name}
+                    type={field.type ?? 'text'}
+                    defaultValue={initial[field.name] ?? ''}
+                    required={field.required ?? true}
+                    maxLength={field.maxLength}
+                    placeholder={field.placeholder}
+                    className={field.narrow ? 'font-mono uppercase' : undefined}
+                    {...(field.type === 'number' ? { min: 1, inputMode: 'numeric' as const } : {})}
+                  />
+                )
+              }
+            </Field>
+          ))}
+          {action.error ? (
+            <div className="sm:col-span-4">
+              <Notice tone="danger">{action.error}</Notice>
+            </div>
+          ) : null}
+          <div className="flex justify-end gap-2 sm:col-span-4">
+            <Button variant="secondary" onClick={props.onClose}>
+              Abbrechen
+            </Button>
+            <Button type="submit" busy={action.busy}>
+              Speichern
+            </Button>
+          </div>
+        </form>
+      </DialogContent>
+    </Dialog>
   );
 }

@@ -104,7 +104,7 @@ export class PreferenceService extends Context.Service<
           const event = yield* loadEvent(sql, actor.eventId);
           const label = (yield* sql<{
             displayLabel: string;
-          }>`SELECT display_label FROM mvp.participant
+          }>`SELECT coalesce(display_label, ref) AS display_label FROM mvp.participant
             WHERE id = ${actor.participantId} AND event_id = ${actor.eventId}`)[0];
           if (!label) return yield* Effect.fail(fail.unauthenticated());
           const topics = yield* sql<{ id: string; title: string; description: string }>`

@@ -6,7 +6,7 @@ import { formatTime } from '../domain/time';
 import {
   getScannerContext,
   leaveScanner,
-  redeemScanner,
+  redeemInvitation,
   scanTicket,
 } from '../functions/access.functions';
 import type { ScanResult, ScanStatus } from '../server/services/admission.server';
@@ -29,7 +29,7 @@ const statusText: Record<
   already_admitted: {
     title: 'Bereits eingelassen',
     tone: 'warn',
-    detail: 'Kein erneuter Einlass. Bei Bedarf Infopunkt.',
+    detail: 'Kein erneuter Einlass. Bei Bedarf zum Info-Point.',
   },
   invalid: {
     title: 'Ungültiger Code',
@@ -39,7 +39,7 @@ const statusText: Record<
   revoked: {
     title: 'Pass gesperrt',
     tone: 'danger',
-    detail: 'Dieser Pass wurde widerrufen. Bitte zum Infopunkt.',
+    detail: 'Dieser Pass wurde gesperrt. Bitte zum Info-Point.',
   },
   wrong_event: {
     title: 'Andere Veranstaltung',
@@ -97,7 +97,7 @@ function ScannerPage() {
 }
 
 function ScannerLogin() {
-  const redeem = useServerFn(redeemScanner);
+  const redeem = useServerFn(redeemInvitation);
   const router = useRouter();
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -105,9 +105,11 @@ function ScannerLogin() {
     e.preventDefault();
     setBusy(true);
     setError(null);
-    const code = String(new FormData(e.currentTarget).get('code') ?? '');
+    const raw = String(new FormData(e.currentTarget).get('code') ?? '');
+    // A pasted full link works too: only the part after # is the code.
+    const code = raw.includes('#') ? (raw.split('#').pop() ?? '') : raw;
     try {
-      const r = await redeem({ data: { code } });
+      const r = await redeem({ data: { code, expect: 'scanner' } });
       if (r.ok) await router.invalidate();
       else setError(r.message);
     } catch {
@@ -119,7 +121,9 @@ function ScannerLogin() {
   return (
     <main id="inhalt" className="mx-auto max-w-md px-4 py-10">
       <h1 className="text-2xl font-semibold">Einlass-Scanner</h1>
-      <p className="mt-2 text-muted">Gib den Scanner-Code vom Organisationsteam ein.</p>
+      <p className="mt-2 text-muted">
+        Öffne den Scanner-Link vom Orga-Team. Alternativ den Code hier eingeben.
+      </p>
       <form onSubmit={submit} className="mt-6 flex flex-col gap-4">
         <Field label="Scanner-Code" error={error}>
           {(p) => (

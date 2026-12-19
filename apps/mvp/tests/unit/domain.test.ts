@@ -8,6 +8,8 @@ import {
   TICKET_LENGTH,
 } from '../../src/domain/codes';
 import { csvCell, parseCsv, rosterTemplate, toCsv, validateRoster } from '../../src/domain/csv';
+import { otherEvent, smallEvent } from '../../src/domain/fixtures';
+import { schoolCode, slugify } from '../../src/domain/naming';
 import { canTransition, PHASES, scheduleVisible, structureEditable } from '../../src/domain/phases';
 import { isValidTimeZone, localParts, zonedToUtc } from '../../src/domain/time';
 import { loadConfig } from '../../src/server/config.server';
@@ -54,13 +56,37 @@ describe('csv', () => {
   });
 
   test('template is valid and roster validation reports row-specific errors', () => {
-    const template = parseCsv(rosterTemplate);
-    if (!template.ok) throw new Error('template');
-    const schools = new Set(['NORD', 'HAFEN']);
-    expect(validateRoster(template.rows, schools, new Set()).errors).toEqual([]);
+    const schools = new Set(['NORD', 'HAFEN', 'ATHE', 'HAFE']);
+    for (const collectNames of [false, true]) {
+      const template = parseCsv(rosterTemplate(collectNames));
+      if (!template.ok) throw new Error('template');
+      expect(validateRoster(template.rows, schools, new Set(), { collectNames }).errors).toEqual(
+        [],
+      );
+    }
+    // A name column is refused unless the event collects names.
+    expect(
+      validateRoster(
+        [
+          ['schule', 'referenz', 'name'],
+          ['NORD', 'X-1', 'Name'],
+        ],
+        schools,
+        new Set(),
+      ).errors[0]?.message,
+    ).toContain('keine Namen');
+    const minimal = validateRoster(
+      [
+        ['schule', 'referenz'],
+        ['NORD', 'M-1'],
+      ],
+      schools,
+      new Set(),
+    );
+    expect(minimal.rows).toEqual([{ line: 2, schoolCode: 'NORD', ref: 'M-1', label: null }]);
     const result = validateRoster(
       [
-        ['schule', 'referenz', 'anzeigename'],
+        ['schule', 'referenz', 'name'],
         ['nord', 'A-1', 'Gut'],
         ['NORD', 'A-1', 'Doppelt'],
         ['NORD', 'EXIST', 'Vorhanden'],
@@ -71,9 +97,11 @@ describe('csv', () => {
       ],
       schools,
       new Set(['EXIST']),
+      { collectNames: true },
     );
-    expect(result.rows.map((r) => r.line)).toEqual([2]);
-    expect(result.errors.map((e) => e.line)).toEqual([3, 4, 5, 6, 7, 8]);
+    // Line 7 (empty name) is valid: names are optional even when collected.
+    expect(result.rows.map((r) => r.line)).toEqual([2, 7]);
+    expect(result.errors.map((e) => e.line)).toEqual([3, 4, 5, 6, 8]);
     expect(validateRoster([['falsch']], schools, new Set()).errors[0]?.line).toBe(1);
   });
 
@@ -141,5 +169,31 @@ describe('configuration guard', () => {
     ['weak secret', { MVP_AUTH_SECRET: 'short' }],
   ])('rejects %s', (_, override) => {
     expect(() => loadConfig({ ...valid, ...override })).toThrow();
+  });
+});
+
+describe('naming', () => {
+  test('school codes come from the distinctive word, with collision suffixes', () => {
+    expect(schoolCode('Gymnasium Athenaeum')).toBe('ATHE');
+    expect(schoolCode('Berufsbildende Schulen Geest (fiktiv)')).toBe('GEES');
+    expect(schoolCode('Integrierte Gesamtschule Marschland')).toBe('MARS');
+    expect(schoolCode('Gymnasium am Deich')).toBe('DEIC');
+    expect(schoolCode('Schule Übersee')).toBe('UEBE');
+    expect(schoolCode('Gymnasium')).toBe('GYMN');
+    expect(schoolCode('Gymnasium Athenaeum', ['ATHE'])).toBe('ATHE2');
+    expect(schoolCode('Gymnasium Athenaeum', ['athe', 'ATHE2'])).toBe('ATHE3');
+    for (const school of [...smallEvent.schools, ...otherEvent.schools]) {
+      expect(schoolCode(school.name)).toBe(school.code);
+    }
+    for (const name of ['', '!!!', 'Ä', 'Gymnasium Straße der Einheit 12345678901234567890']) {
+      expect(schoolCode(name)).toMatch(/^[A-Z0-9][A-Z0-9-]{0,15}$/);
+    }
+  });
+
+  test('slugs are URL-safe and stable', () => {
+    expect(slugify('Erstwählerforum Hamburg 2027')).toBe('erstwaehlerforum-hamburg-2027');
+    expect(slugify('  Forum -- Süd!  ')).toBe('forum-sued');
+    expect(slugify('x')).toMatch(/^[a-z0-9][a-z0-9-]{1,62}$/);
+    expect(slugify('a'.repeat(100)).length).toBeLessThanOrEqual(63);
   });
 });

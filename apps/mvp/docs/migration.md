@@ -9,15 +9,15 @@ review by the Core/Identity/Solver owners.
 The MVP is a modular monolith with four layers. Each lower layer can be
 replaced without touching the ones above it:
 
-| Layer | MVP implementation | Future replacement |
-| --- | --- | --- |
-| UI | `src/routes`, `src/components` | Unchanged; move primitives into `@forumkit/ui` |
-| BFF / server functions | `src/functions/*.functions.ts` | Same files, calling gRPC adapters instead of in-process services |
-| Domain services | Effect `Context.Service`s in `src/server/services` | Adapter layers implementing the same interfaces over gRPC |
-| Persistence | `effect/sql` + `@effect/sql-pg`, `migrations/*.sql` | Core (Rust/SQLx) and Identity databases |
+| Layer                  | MVP implementation                                  | Future replacement                                               |
+| ---------------------- | --------------------------------------------------- | ---------------------------------------------------------------- |
+| UI                     | `src/routes`, `src/components`                      | Unchanged; move primitives into `@forumkit/ui`                   |
+| BFF / server functions | `src/functions/*.functions.ts`                      | Same files, calling gRPC adapters instead of in-process services |
+| Domain services        | Effect `Context.Service`s in `src/server/services`  | Adapter layers implementing the same interfaces over gRPC        |
+| Persistence            | `effect/sql` + `@effect/sql-pg`, `migrations/*.sql` | Core (Rust/SQLx) and Identity databases                          |
 
-Server functions depend only on service interfaces (`EventService`,
-`RosterService`, `AccessService`, `PreferenceService`, `AllocationService`,
+Server functions depend only on service interfaces (`MembershipService`,
+`EventService`, `RosterService`, `AccessService`, `PreferenceService`, `AllocationService`,
 `AdmissionService`). Replacing a service means providing a different
 `Layer` in `runtime.server.ts`, e.g. `AllocationService.grpcLayer` built on
 `@forumkit/sdk`.
@@ -62,12 +62,25 @@ Server functions depend only on service interfaces (`EventService`,
 
 ## Mapping notes
 
-| MVP concept | Probable service owner |
-| --- | --- |
-| event, school, room, time_slot, topic, session | Core |
-| participant (ref + synthetic label) | Core (pseudonymous); names/contact stay in Identity |
+| MVP concept                                      | Probable service owner                                  |
+| ------------------------------------------------ | ------------------------------------------------------- |
+| event, school, room, time_slot, topic, session   | Core                                                    |
+| participant (ref + synthetic label)              | Core (pseudonymous); names/contact stay in Identity     |
 | invitation, access_session (participant/scanner) | Identity (or Core admission credentials, to be decided) |
-| preference_submission/choice | Core |
-| allocation_run/assignment | Core (persistence) + Solver (computation) |
-| ticket, admission, reentry_grant | Core admission |
-| organizer user/session | Identity |
+| preference_submission/choice                     | Core                                                    |
+| allocation_run/assignment                        | Core (persistence) + Solver (computation)               |
+| ticket, admission, reentry_grant                 | Core admission                                          |
+| organizer user/session                           | Identity                                                |
+| organization, org_membership, staff_membership   | Identity (authorization) or Core (to be decided)        |
+| Info Point access (invitation kind `infopoint`)  | same owner as scanner credentials                       |
+
+## Sign-in (proposed, not built)
+
+- **Organizers**: SSO via OIDC against the organization's identity provider,
+  brokered by the Identity service; Better Auth email/password stays only for
+  local demos. Provider choice is open.
+- **Participants**: school OIDC where a school offers it, mapped to the
+  pseudonymous participant reference; invitation links (current MVP) remain
+  the fallback for schools without OIDC.
+- **Scanner and Info Point**: device links as today, later possibly
+  short-lived credentials issued by an organizer session.

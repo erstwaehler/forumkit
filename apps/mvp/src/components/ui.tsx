@@ -1,6 +1,6 @@
 /**
- * Small shadcn-style primitives (copied-in components, Tailwind classes, no
- * extra runtime dependency). Every control has a visible label and focus state.
+ * shadcn/ui-style primitives (copied-in components on Tailwind tokens; overlays
+ * live in overlay.tsx). Every control has a visible label and focus state.
  */
 import {
   type ButtonHTMLAttributes,
@@ -20,15 +20,17 @@ export function useHydrated() {
   return hydrated;
 }
 
-const cx = (...classes: Array<string | false | null | undefined>) =>
-  classes.filter(Boolean).join(' ');
+import { cn } from '../lib/cn';
 
-type Variant = 'primary' | 'secondary' | 'danger' | 'ghost';
+const cx = cn;
+
+type Variant = 'primary' | 'secondary' | 'danger' | 'danger-solid' | 'ghost';
 
 const variants: Record<Variant, string> = {
   primary: 'bg-forest text-white border-forest hover:bg-forest-dark',
   secondary: 'bg-surface text-ink border-rule-strong hover:bg-forest-wash',
   danger: 'bg-surface text-danger border-danger hover:bg-danger-wash',
+  'danger-solid': 'bg-danger text-white border-danger hover:opacity-90',
   ghost: 'bg-transparent text-forest border-transparent hover:bg-forest-wash',
 };
 
@@ -43,7 +45,7 @@ export function Button({
 }: ButtonHTMLAttributes<HTMLButtonElement> & {
   variant?: Variant;
   busy?: boolean;
-  size?: 'sm' | 'md';
+  size?: 'sm' | 'md' | 'icon';
 }) {
   const hydrated = useHydrated();
   return (
@@ -54,7 +56,11 @@ export function Button({
       aria-busy={busy || undefined}
       className={cx(
         'inline-flex items-center justify-center gap-2 rounded-[0.35rem] border font-semibold disabled:cursor-not-allowed disabled:opacity-60',
-        size === 'sm' ? 'min-h-9 px-3 text-sm' : 'min-h-11 px-4 text-[0.95rem]',
+        size === 'sm'
+          ? 'min-h-9 px-3 text-sm'
+          : size === 'icon'
+            ? 'size-9 p-0'
+            : 'min-h-11 px-4 text-[0.95rem]',
         variants[variant],
         className,
       )}
@@ -207,6 +213,36 @@ export function Stat({
       <dd className="mt-1 text-2xl font-semibold tabular-nums">{value}</dd>
       {detail ? <dd className="mt-0.5 text-xs text-muted">{detail}</dd> : null}
     </div>
+  );
+}
+
+/** Page title with optional description and actions; one h1 per page. */
+export function PageHeader({
+  title,
+  description,
+  actions,
+}: {
+  title: string;
+  description?: ReactNode;
+  actions?: ReactNode;
+}) {
+  return (
+    <header className="mb-5 flex flex-wrap items-end justify-between gap-3">
+      <div className="min-w-0">
+        <h1 className="text-2xl font-semibold tracking-tight">{title}</h1>
+        {description ? <div className="mt-1 text-sm text-muted">{description}</div> : null}
+      </div>
+      {actions ? <div className="flex flex-wrap gap-2">{actions}</div> : null}
+    </header>
+  );
+}
+
+/** Keyboard shortcut hint. */
+export function Kbd({ children }: { children: ReactNode }) {
+  return (
+    <kbd className="whitespace-nowrap rounded border border-rule bg-paper px-1.5 py-0.5 font-mono text-[0.7rem] text-muted">
+      {children}
+    </kbd>
   );
 }
 

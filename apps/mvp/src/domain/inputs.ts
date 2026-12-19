@@ -33,12 +33,35 @@ export const LocalDateTime = Schema.String.pipe(
 
 export const EventId = Schema.Struct({ eventId: Uuid });
 
+export const Slug = Schema.String.pipe(
+  Schema.check(
+    Schema.isPattern(/^[a-z0-9][a-z0-9-]{1,62}$/, {
+      message: 'Kürzel: a–z, 0–9 und -, 2–63 Zeichen',
+    }),
+  ),
+);
+
 export const CreateEventInput = Schema.Struct({
+  organizationId: Uuid,
   name: Text(120),
-  slug: Schema.String.pipe(Schema.check(Schema.isPattern(/^[a-z0-9][a-z0-9-]{1,62}$/))),
+  slug: Slug,
   timeZone: Text(64),
   startsOn: LocalDate,
 });
+
+export const EventSlugInput = Schema.Struct({ slug: Slug });
+
+export const ArchiveEventInput = Schema.Struct({
+  eventId: Uuid,
+  version: Version,
+  archived: Schema.Boolean,
+});
+
+/** Deleting requires typing the event slug as confirmation. */
+export const DeleteEventInput = Schema.Struct({ eventId: Uuid, confirmSlug: Text(63) });
+
+export const MemberInput = Schema.Struct({ eventId: Uuid, email: Text(254) });
+export const RemoveMemberInput = Schema.Struct({ eventId: Uuid, userId: Text(64) });
 
 export const UpdateEventInput = Schema.Struct({
   eventId: Uuid,
@@ -54,6 +77,7 @@ export const UpdateEventInput = Schema.Struct({
   assignmentCount: Schema.Int.pipe(Schema.check(Schema.isBetween({ minimum: 1, maximum: 4 }))),
   marketName: Text(80),
   marketLocation: Text(120, 0),
+  collectNames: Schema.Boolean,
 });
 
 export const PhaseInput = Schema.Struct({
@@ -65,9 +89,9 @@ export const PhaseInput = Schema.Struct({
 export const SchoolInput = Schema.Struct({
   eventId: Uuid,
   id: Schema.NullOr(Uuid),
-  code: Code,
+  /** Empty: generated from the name (e.g. ATHE). */
+  code: Schema.Union([Code, Schema.Literal('')]),
   name: Text(120),
-  marketSlotId: Schema.NullOr(Uuid),
 });
 
 export const RoomInput = Schema.Struct({
@@ -133,11 +157,25 @@ export const IssueInvitesInput = Schema.Struct({
   participantIds: Schema.NullOr(Schema.Array(Uuid).pipe(Schema.check(Schema.isMaxLength(5000)))),
 });
 
-export const ScannerInviteInput = Schema.Struct({ eventId: Uuid, label: Text(80) });
+export const IssueLinksInput = Schema.Struct({
+  eventId: Uuid,
+  /** missing: only people without an active link; all: replace every link. */
+  scope: Schema.Literals(['missing', 'all'] as const),
+});
+
+export const ParticipantInviteInput = Schema.Struct({ eventId: Uuid, participantId: Uuid });
+
+export const StaffInviteInput = Schema.Struct({
+  eventId: Uuid,
+  kind: Schema.Literals(['scanner', 'infopoint'] as const),
+  label: Text(80),
+});
 export const RevokeInput = Schema.Struct({ eventId: Uuid, invitationId: Uuid });
 
 export const RedeemInput = Schema.Struct({
   code: Schema.String.pipe(Schema.check(Schema.isMaxLength(80))),
+  /** Optional: only accept invitations for this role (e.g. on the scanner page). */
+  expect: Schema.optional(Schema.Literals(['participant', 'scanner', 'infopoint'] as const)),
 });
 
 export const PreferencesInput = Schema.Struct({
@@ -176,4 +214,7 @@ export const ParticipantRefInput = Schema.Struct({
   ref: Schema.String.pipe(Schema.check(Schema.isPattern(/^[A-Za-z0-9_-]{1,40}$/))),
 });
 
-export const SelectEventInput = Schema.Struct({ eventId: Uuid });
+export const InfoLookupInput = Schema.Struct({
+  mode: Schema.Literals(['ref', 'school', 'name'] as const),
+  query: Text(80),
+});

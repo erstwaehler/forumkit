@@ -9,7 +9,6 @@ import { Context, Effect, Layer, type Schema } from 'effect';
 import * as SqlClient from 'effect/sql/SqlClient';
 import { type DomainError, fail } from '../../domain/errors';
 import type {
-  CreateEventInput,
   DeleteInput,
   PhaseInput,
   RoomInput,
@@ -19,14 +18,17 @@ import type {
   TopicInput,
   UpdateEventInput,
 } from '../../domain/inputs';
+import { schoolCode } from '../../domain/naming';
 import { canTransition, type Phase, phaseLabel, structureEditable } from '../../domain/phases';
 import { isValidTimeZone, localParts, zonedToUtc } from '../../domain/time';
 import { audit, type EventRow, iso, loadEvent, mapSqlError } from '../sql.server';
+import type { EventRole } from './membership.server';
 
 export interface OrganizerActor {
   readonly kind: 'organizer';
   readonly userId: string;
   readonly eventId: string;
+  readonly role: EventRole;
 }
 
 export interface EventDto {
@@ -47,14 +49,17 @@ export interface EventDto {
   readonly marketName: string;
   readonly marketLocation: string;
   readonly version: number;
+  readonly organizationId: string;
+  readonly archived: boolean;
+  readonly collectNames: boolean;
 }
 
 export interface SchoolDto {
   readonly id: string;
   readonly code: string;
   readonly name: string;
-  readonly marketSlotId: string | null;
   readonly participantCount: number;
+  readonly submissionCount: number;
 }
 export interface RoomDto {
   readonly id: string;
@@ -135,6 +140,9 @@ export function toEventDto(row: EventRow): EventDto {
     marketName: row.marketName,
     marketLocation: row.marketLocation,
     version: row.version,
+    organizationId: row.organizationId,
+    archived: row.archivedAt !== null,
+    collectNames: row.collectNames,
   };
 }
 
@@ -144,14 +152,6 @@ const overlaps = (a: { startsAt: Date; endsAt: Date }, b: { startsAt: Date; ends
 export class EventService extends Context.Service<
   EventService,
   {
-    listForUser(
-      userId: string,
-    ): Effect.Effect<ReadonlyArray<Pick<EventDto, 'id' | 'name' | 'phase' | 'startsOn'>>>;
-    isOrganizer(userId: string, eventId: string): Effect.Effect<boolean>;
-    createEvent(
-      userId: string,
-      input: Schema.Schema.Type<typeof CreateEventInput>,
-    ): Effect.Effect<EventDto, DomainError>;
     structure(eventId: string): Effect.Effect<StructureDto, DomainError>;
     overview(eventId: string): Effect.Effect<OverviewDto, DomainError>;
     updateEvent(
@@ -192,7 +192,6 @@ export class EventService extends Context.Service<
     EventService,
     Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;
-      const orDie = <A, E, R>(effect: Effect.Effect<A, E, R>) => effect.pipe(Effect.orDie);
 
       /** Locks the event row and requires a phase that allows structural edits. */
       const lockEditable = (eventId: string) =>
@@ -248,47 +247,16 @@ export class EventService extends Context.Service<
           if ((rows[0]?.n ?? 0) === 0) return yield* Effect.fail(fail.notFound());
         });
 
-      const listForUser = (userId: string) =>
-        orDie(
-          sql<{ id: string; name: string; phase: Phase; startsOn: string }>`
-            SELECT e.id, e.name, e.phase, e.starts_on::text AS starts_on FROM mvp.event e
-            JOIN mvp.staff_membership m ON m.event_id = e.id AND m.user_id = ${userId}
-            ORDER BY e.starts_on DESC, e.name`,
-        );
-
-      const isOrganizer = (userId: string, eventId: string) =>
-        orDie(
-          sql<{ n: number }>`SELECT count(*)::int AS n FROM mvp.staff_membership
-            WHERE user_id = ${userId} AND event_id = ${eventId} AND role = 'organizer'`,
-        ).pipe(Effect.map((rows) => (rows[0]?.n ?? 0) > 0));
-
-      const createEvent = (userId: string, input: Schema.Schema.Type<typeof CreateEventInput>) =>
-        Effect.gen(function* () {
-          if (!isValidTimeZone(input.timeZone))
-            return yield* Effect.fail(fail.invalid('Unbekannte Zeitzone.'));
-          const taken = yield* sql<{
-            n: number;
-          }>`SELECT count(*)::int AS n FROM mvp.event WHERE slug = ${input.slug}`;
-          if ((taken[0]?.n ?? 0) > 0)
-            return yield* Effect.fail(fail.conflict('Dieses Kürzel ist bereits vergeben.'));
-          const rows = yield* sql<{
-            id: string;
-          }>`INSERT INTO mvp.event (slug, name, time_zone, starts_on, ends_on)
-            VALUES (${input.slug}, ${input.name}, ${input.timeZone}, ${input.startsOn}::date, ${input.startsOn}::date) RETURNING id`;
-          const id = rows[0]?.id ?? '';
-          yield* sql`INSERT INTO mvp.staff_membership (event_id, user_id, role) VALUES (${id}, ${userId}, 'organizer')`;
-          yield* audit(sql, id, `user:${userId}`, 'event.created');
-          return toEventDto(yield* loadEvent(sql, id));
-        }).pipe(sql.withTransaction, mapSqlError());
-
       const structure = (eventId: string) =>
         Effect.gen(function* () {
           const event = yield* loadEvent(sql, eventId);
           const [schools, rooms, slots, topics, sessions] = yield* Effect.all(
             [
-              sql<SchoolDto>`SELECT s.id, s.code, s.name, s.market_slot_id,
-                (SELECT count(*)::int FROM mvp.participant p WHERE p.school_id = s.id) AS participant_count
-                FROM mvp.school s WHERE s.event_id = ${eventId} ORDER BY s.code`,
+              sql<SchoolDto>`SELECT s.id, s.code, s.name,
+                (SELECT count(*)::int FROM mvp.participant p WHERE p.school_id = s.id) AS participant_count,
+                (SELECT count(*)::int FROM mvp.preference_submission ps JOIN mvp.participant p ON p.id = ps.participant_id
+                  WHERE p.school_id = s.id) AS submission_count
+                FROM mvp.school s WHERE s.event_id = ${eventId} ORDER BY s.name`,
               sql<RoomDto>`SELECT id, code, name, capacity FROM mvp.room WHERE event_id = ${eventId} ORDER BY code`,
               loadSlots(eventId),
               sql<TopicDto>`SELECT id, code, title, description FROM mvp.topic WHERE event_id = ${eventId} ORDER BY code`,
@@ -397,7 +365,12 @@ export class EventService extends Context.Service<
             preferences_open_from = ${from}, preferences_open_until = ${until},
             preference_count = ${input.preferenceCount}, assignment_count = ${input.assignmentCount},
             market_name = ${input.marketName}, market_location = ${input.marketLocation},
+            collect_names = ${input.collectNames},
             version = version + 1, updated_at = now() WHERE id = ${actor.eventId}`;
+          if (event.collectNames && !input.collectNames) {
+            // Turning name collection off deletes names already stored (data minimization).
+            yield* sql`UPDATE mvp.participant SET display_label = NULL WHERE event_id = ${actor.eventId}`;
+          }
           yield* audit(sql, actor.eventId, `user:${actor.userId}`, 'event.updated');
           return toEventDto(yield* loadEvent(sql, actor.eventId));
         }).pipe(sql.withTransaction, mapSqlError());
@@ -452,19 +425,24 @@ export class EventService extends Context.Service<
         Effect.gen(function* () {
           yield* lockEditable(actor.eventId);
           if (input.id) yield* requireOwnRow('school', actor.eventId, input.id);
-          if (yield* codeTaken('school', actor.eventId, input.code, input.id)) {
-            return yield* Effect.fail(
-              fail.conflict(`Das Kürzel ${input.code} ist bereits vergeben.`),
+          let code = input.code;
+          if (code === '') {
+            // Generated from the name; collisions get a numeric suffix (ATHE2).
+            const taken = yield* sql<{ code: string }>`SELECT code FROM mvp.school
+              WHERE event_id = ${actor.eventId} AND id IS DISTINCT FROM ${input.id}`;
+            code = schoolCode(
+              input.name,
+              taken.map((t) => t.code),
             );
+          } else if (yield* codeTaken('school', actor.eventId, code, input.id)) {
+            return yield* Effect.fail(fail.conflict(`Das Kürzel ${code} ist bereits vergeben.`));
           }
-          if (input.marketSlotId)
-            yield* requireOwnRow('time_slot', actor.eventId, input.marketSlotId);
           if (input.id) {
-            yield* sql`UPDATE mvp.school SET code = ${input.code}, name = ${input.name}, market_slot_id = ${input.marketSlotId}
+            yield* sql`UPDATE mvp.school SET code = ${code}, name = ${input.name}
               WHERE id = ${input.id} AND event_id = ${actor.eventId}`;
           } else {
-            yield* sql`INSERT INTO mvp.school (event_id, code, name, market_slot_id)
-              VALUES (${actor.eventId}, ${input.code}, ${input.name}, ${input.marketSlotId})`;
+            yield* sql`INSERT INTO mvp.school (event_id, code, name)
+              VALUES (${actor.eventId}, ${code}, ${input.name})`;
           }
         }).pipe(sql.withTransaction, mapSqlError());
 
@@ -627,9 +605,6 @@ export class EventService extends Context.Service<
         );
 
       return EventService.of({
-        listForUser,
-        isOrganizer,
-        createEvent,
         structure,
         overview,
         updateEvent,

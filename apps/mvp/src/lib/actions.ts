@@ -1,11 +1,15 @@
-import { redirect, useRouter } from '@tanstack/react-router';
+import { notFound, redirect, useRouter } from '@tanstack/react-router';
 import { useCallback, useState } from 'react';
 import type { ActionResult } from '../domain/errors';
 
-/** Unwraps a loader result; unauthenticated callers are redirected to `loginTo`. */
+/**
+ * Unwraps a loader result; unauthenticated callers are redirected to `loginTo`,
+ * unknown or inaccessible resources render the not-found page.
+ */
 export function must<A>(result: ActionResult<A>, loginTo: string): A {
   if (result.ok) return result.data;
   if (result.code === 'unauthenticated') throw redirect({ to: loginTo });
+  if (result.code === 'not_found' || result.code === 'forbidden') throw notFound();
   throw new Error(result.message);
 }
 

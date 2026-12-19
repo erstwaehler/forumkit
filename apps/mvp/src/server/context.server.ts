@@ -9,18 +9,24 @@ import { type DomainError, fail } from '../domain/errors';
 import { getAuth } from './auth.server';
 import { getConfig } from './config.server';
 import {
+  type AccessKind,
   AccessService,
   type ParticipantActor,
-  type ScannerActor,
   SESSION_TTL_HOURS,
+  type StaffActor,
 } from './services/access.server';
-import { EventService, type OrganizerActor } from './services/structure.server';
+import {
+  type EventSummaryDto,
+  MembershipService,
+  type OrganizationDto,
+} from './services/membership.server';
+import type { OrganizerActor } from './services/structure.server';
 
-export const EVENT_COOKIE = 'fk-mvp-event';
-export const ACCESS_COOKIE = {
+export const ACCESS_COOKIE: Record<AccessKind, string> = {
   participant: 'fk-mvp-participant',
   scanner: 'fk-mvp-scanner',
-} as const;
+  infopoint: 'fk-mvp-infopoint',
+};
 
 export function cookieOptions(maxAgeSeconds: number) {
   return {
@@ -32,11 +38,11 @@ export function cookieOptions(maxAgeSeconds: number) {
   };
 }
 
-export function setAccessCookie(kind: 'participant' | 'scanner', token: string) {
+export function setAccessCookie(kind: AccessKind, token: string) {
   setCookie(ACCESS_COOKIE[kind], token, cookieOptions(SESSION_TTL_HOURS[kind] * 3600));
 }
 
-export function clearAccessCookie(kind: 'participant' | 'scanner') {
+export function clearAccessCookie(kind: AccessKind) {
   deleteCookie(ACCESS_COOKIE[kind], cookieOptions(0));
 }
 
@@ -49,15 +55,10 @@ export const decode = <S extends Schema.Constraint>(schema: S, data: unknown) =>
     }),
   ) as Effect.Effect<S['Type'], DomainError, never>;
 
-export interface OrganizerContext {
+export interface OrganizerSession {
   readonly user: { readonly id: string; readonly name: string; readonly email: string };
-  readonly events: ReadonlyArray<{
-    readonly id: string;
-    readonly name: string;
-    readonly phase: string;
-    readonly startsOn: string;
-  }>;
-  readonly eventId: string | null;
+  readonly organizations: ReadonlyArray<OrganizationDto>;
+  readonly events: ReadonlyArray<EventSummaryDto>;
 }
 
 const sessionUser = Effect.tryPromise({
@@ -69,34 +70,47 @@ const sessionUser = Effect.tryPromise({
   ),
 );
 
-/** Current organizer and selected event (cookie, validated against memberships). */
-export const organizerContext = Effect.gen(function* () {
+/** Signed-in organizer with the organizations and events they may access. */
+export const organizerSession = Effect.gen(function* () {
   const user = yield* sessionUser;
-  const events = yield* EventService.use((s) => s.listForUser(user.id));
-  const preferred = getCookie(EVENT_COOKIE);
-  const eventId = events.find((e) => e.id === preferred)?.id ?? events[0]?.id ?? null;
+  const organizations = yield* MembershipService.use((s) => s.organizations(user.id));
+  const events = yield* MembershipService.use((s) => s.events(user.id));
   return {
     user: { id: user.id, name: user.name, email: user.email },
+    organizations,
     events,
-    eventId,
-  } satisfies OrganizerContext;
+  } satisfies OrganizerSession;
 });
 
-/** Organizer actor for the selected event; fails when no event is available. */
-export const currentOrganizer = Effect.gen(function* () {
-  const ctx = yield* organizerContext;
-  if (!ctx.eventId) return yield* Effect.fail(fail.notFound('Veranstaltung'));
-  return { kind: 'organizer', userId: ctx.user.id, eventId: ctx.eventId } satisfies OrganizerActor;
-});
+/** The signed-in user's id, or unauthenticated. */
+export const organizerUserId = Effect.map(sessionUser, (u) => u.id);
 
-/** Organizer actor for an explicitly named event: membership is re-checked server-side. */
-export const organizerFor = (eventId: string) =>
+/**
+ * Organizer actor for an explicitly named event. Access is re-checked on the
+ * server for every call. Writes are refused for archived events. Unknown and
+ * inaccessible events fail identically (no existence leak).
+ */
+export const organizerFor = (eventId: string, options: { readonly write?: boolean } = {}) =>
   Effect.gen(function* () {
     const user = yield* sessionUser;
-    const member = yield* EventService.use((s) => s.isOrganizer(user.id, eventId));
-    if (!member) return yield* Effect.fail(fail.forbidden());
-    return { kind: 'organizer', userId: user.id, eventId } satisfies OrganizerActor;
+    const events = yield* MembershipService.use((s) => s.events(user.id));
+    const event = events.find((e) => e.id === eventId);
+    if (!event) return yield* Effect.fail(fail.forbidden());
+    if (options.write !== false && event.archived) {
+      return yield* Effect.fail(
+        fail.phase('Die Veranstaltung ist archiviert und kann nur gelesen werden.'),
+      );
+    }
+    return {
+      kind: 'organizer',
+      userId: user.id,
+      eventId,
+      role: event.role,
+    } satisfies OrganizerActor;
   });
+
+/** Read access (archived events included). */
+export const organizerReads = (eventId: string) => organizerFor(eventId, { write: false });
 
 export const participantActor: Effect.Effect<ParticipantActor, DomainError, AccessService> =
   Effect.gen(function* () {
@@ -107,15 +121,17 @@ export const participantActor: Effect.Effect<ParticipantActor, DomainError, Acce
     return actor;
   });
 
-export const scannerActor: Effect.Effect<ScannerActor, DomainError, AccessService> = Effect.gen(
-  function* () {
-    const token = getCookie(ACCESS_COOKIE.scanner);
+/** Scanner or Info Point actor from its own access cookie. */
+export const staffActor = (
+  kind: 'scanner' | 'infopoint',
+): Effect.Effect<StaffActor, DomainError, AccessService> =>
+  Effect.gen(function* () {
+    const token = getCookie(ACCESS_COOKIE[kind]);
     if (!token || token.length > 100) return yield* Effect.fail(fail.unauthenticated());
-    const actor = yield* AccessService.use((s) => s.resolveScanner(token));
+    const actor = yield* AccessService.use((s) => s.resolveStaff(kind, token));
     if (!actor) return yield* Effect.fail(fail.unauthenticated());
     return actor;
-  },
-);
+  });
 
 /**
  * In-memory fixed-window limiter (single-process demo). Keys never contain

@@ -14,7 +14,7 @@ import { computeMetrics } from '../src/domain/metrics';
 import { loadConfig, processEnv } from '../src/server/config.server';
 import { runMigrations } from '../src/server/db.server';
 import { makeAppLayer } from '../src/server/runtime.server';
-import { seedFixture } from '../src/server/seed.server';
+import { ensureOrganization, seedFixture } from '../src/server/seed.server';
 import { AllocationService } from '../src/server/services/allocation.server';
 import { EventService } from '../src/server/services/structure.server';
 
@@ -28,10 +28,7 @@ const toMs = (hhmm: string) => {
   return (h * 60 + m) * 60_000;
 };
 const people = largeEvent.schools.flatMap((s) =>
-  Array.from({ length: largeEvent.participantsPerSchool }, (_, i) => ({
-    id: `${s.code}-${i}`,
-    market: s.marketSlot,
-  })),
+  Array.from({ length: s.size }, (_, i) => ({ id: `${s.code}-${i}` })),
 );
 const prefs = syntheticPreferences(
   people.map((p) => p.id),
@@ -55,7 +52,7 @@ const input = {
   participants: people.map((p) => ({
     id: p.id,
     preferences: prefs.get(p.id) ?? [],
-    blockedSlotIds: p.market ? [p.market] : [],
+    blockedSlotIds: [],
   })),
   assignmentCount: 2,
   seed: 'bench',
@@ -103,15 +100,25 @@ const program = Effect.gen(function* () {
   yield* sql`INSERT INTO auth."user" (id, name, email, "emailVerified", "createdAt", "updatedAt")
     VALUES ('bench', 'Bench', 'bench@demo.invalid', true, now(), now())`;
   const t0 = performance.now();
+  const organizationId = yield* ensureOrganization(
+    { slug: 'bench', name: 'Benchmark (synthetisch)' },
+    'bench',
+  );
   const seeded = yield* seedFixture({
     fixture: largeEvent,
     organizerUserId: 'bench',
+    organizationId,
     state: 'preferences_open',
     responseRate: 0.92,
     keepOpenPerSchool: 0,
   });
   const seedMs = performance.now() - t0;
-  const actor = { kind: 'organizer', userId: 'bench', eventId: seeded.eventId } as const;
+  const actor = {
+    kind: 'organizer',
+    userId: 'bench',
+    eventId: seeded.eventId,
+    role: 'owner',
+  } as const;
   const structure = yield* EventService.use((s) => s.structure(seeded.eventId));
   yield* EventService.use((s) =>
     s.setPhase(actor, {

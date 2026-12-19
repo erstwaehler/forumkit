@@ -8,7 +8,7 @@ import type { FixtureEvent } from '../../src/domain/fixtures';
 import { loadConfig, processEnv } from '../../src/server/config.server';
 import { runMigrations } from '../../src/server/db.server';
 import { type AppServices, makeAppLayer } from '../../src/server/runtime.server';
-import { seedFixture } from '../../src/server/seed.server';
+import { ensureOrganization, seedFixture } from '../../src/server/seed.server';
 
 export const testConfig = () =>
   loadConfig({
@@ -52,19 +52,32 @@ export async function seed(
   responseRate = 0.9,
 ) {
   return runtime.runPromise(
-    seedFixture({
-      fixture,
-      organizerUserId: userId,
-      state: 'preferences_open',
-      responseRate,
-      keepOpenPerSchool: 2,
+    Effect.gen(function* () {
+      // Each test user owns its own organization.
+      const organizationId = yield* ensureOrganization(
+        { slug: `org-${userId}`.toLowerCase(), name: `Org ${userId}` },
+        userId,
+      );
+      return yield* seedFixture({
+        fixture,
+        organizerUserId: userId,
+        organizationId,
+        state: 'preferences_open',
+        responseRate,
+        keepOpenPerSchool: 2,
+      });
     }),
   );
 }
 
 /** Small fixture variant with a different slug so two events coexist. */
 export function variant(fixture: FixtureEvent, slug: string, perSchool: number): FixtureEvent {
-  return { ...fixture, slug, name: `${fixture.name} (${slug})`, participantsPerSchool: perSchool };
+  return {
+    ...fixture,
+    slug,
+    name: `${fixture.name} (${slug})`,
+    schools: fixture.schools.map((s) => ({ ...s, size: perSchool })),
+  };
 }
 
 export const run = <A, E>(runtime: TestRuntime, effect: Effect.Effect<A, E, AppServices>) =>

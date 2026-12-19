@@ -6,7 +6,10 @@
 
 export const MAX_CSV_BYTES = 512 * 1024;
 export const MAX_ROSTER_ROWS = 5000;
-export const ROSTER_HEADER = ['schule', 'referenz', 'anzeigename'] as const;
+/** Minimal roster: school and an opaque reference. */
+export const ROSTER_HEADER = ['schule', 'referenz'] as const;
+/** Only accepted when the event collects names (off by default). */
+export const ROSTER_HEADER_WITH_NAME = ['schule', 'referenz', 'name'] as const;
 
 export type CsvParseResult =
   | { readonly ok: true; readonly rows: string[][] }
@@ -59,7 +62,8 @@ export interface RosterRow {
   readonly line: number;
   readonly schoolCode: string;
   readonly ref: string | null;
-  readonly label: string;
+  /** Name, only when the event collects names and the cell is not empty. */
+  readonly label: string | null;
 }
 
 export interface RowError {
@@ -81,20 +85,35 @@ export function validateRoster(
   parsed: ReadonlyArray<ReadonlyArray<string>>,
   schoolCodes: ReadonlySet<string>,
   existingRefs: ReadonlySet<string>,
+  options: { readonly collectNames: boolean } = { collectNames: false },
 ): RosterValidation {
   const errors: RowError[] = [];
   const rows: RosterRow[] = [];
   const [header, ...body] = parsed;
   const normalizedHeader = (header ?? []).map((h) => h.trim().toLowerCase());
-  if (
-    normalizedHeader.length !== ROSTER_HEADER.length ||
-    ROSTER_HEADER.some((h, i) => normalizedHeader[i] !== h)
-  ) {
+  const matches = (expected: ReadonlyArray<string>) =>
+    normalizedHeader.length === expected.length &&
+    expected.every((h, i) => normalizedHeader[i] === h);
+  const withName = matches(ROSTER_HEADER_WITH_NAME);
+  if (withName && !options.collectNames) {
     return {
       rows: [],
-      errors: [{ line: 1, message: `Kopfzeile muss genau „${ROSTER_HEADER.join(',')}“ lauten.` }],
+      errors: [
+        {
+          line: 1,
+          message:
+            'Für diese Veranstaltung werden keine Namen erfasst. Entferne die Spalte „name“.',
+        },
+      ],
     };
   }
+  if (!withName && !matches(ROSTER_HEADER)) {
+    const allowed = options.collectNames
+      ? `„${ROSTER_HEADER.join(',')}“ oder „${ROSTER_HEADER_WITH_NAME.join(',')}“`
+      : `„${ROSTER_HEADER.join(',')}“`;
+    return { rows: [], errors: [{ line: 1, message: `Kopfzeile muss ${allowed} lauten.` }] };
+  }
+  const columns = withName ? 3 : 2;
   if (body.length === 0)
     return { rows: [], errors: [{ line: 2, message: 'Keine Datenzeilen gefunden.' }] };
   if (body.length > MAX_ROSTER_ROWS) {
@@ -106,11 +125,8 @@ export function validateRoster(
   const seenRefs = new Map<string, number>();
   body.forEach((cells, index) => {
     const line = index + 2;
-    if (cells.length !== ROSTER_HEADER.length) {
-      errors.push({
-        line,
-        message: `Erwartet ${ROSTER_HEADER.length} Spalten, gefunden ${cells.length}.`,
-      });
+    if (cells.length !== columns) {
+      errors.push({ line, message: `Erwartet ${columns} Spalten, gefunden ${cells.length}.` });
       return;
     }
     const [schoolRaw = '', refRaw = '', labelRaw = ''] = cells;
@@ -128,12 +144,17 @@ export function validateRoster(
         rowErrors.push(`Referenz „${ref}“ doppelt (auch in Zeile ${seenRefs.get(ref)}).`);
       else seenRefs.set(ref, line);
     }
-    if (label.length === 0 || label.length > 80) rowErrors.push('Anzeigename: 1 bis 80 Zeichen.');
-    else if (formulaPrefix.test(label))
-      rowErrors.push('Anzeigename darf nicht mit = + - @ beginnen.');
-    else if (controlChars.test(label)) rowErrors.push('Anzeigename enthält Steuerzeichen.');
+    if (label.length > 80) rowErrors.push('Name: höchstens 80 Zeichen.');
+    else if (formulaPrefix.test(label)) rowErrors.push('Name darf nicht mit = + - @ beginnen.');
+    else if (controlChars.test(label)) rowErrors.push('Name enthält Steuerzeichen.');
     if (rowErrors.length > 0) errors.push({ line, message: rowErrors.join(' ') });
-    else rows.push({ line, schoolCode, ref: ref.length > 0 ? ref : null, label });
+    else
+      rows.push({
+        line,
+        schoolCode,
+        ref: ref.length > 0 ? ref : null,
+        label: label.length > 0 ? label : null,
+      });
   });
   return { rows, errors };
 }
@@ -152,8 +173,12 @@ export function toCsv(
   return `\uFEFF${rows.map((row) => row.map(csvCell).join(',')).join('\r\n')}\r\n`;
 }
 
-export const rosterTemplate = toCsv([
-  [...ROSTER_HEADER],
-  ['NORD', 'NORD-0101', 'Teilnehmende Demo 101'],
-  ['HAFEN', '', 'Teilnehmende Demo 102'],
-]);
+/** Example file; an empty reference is generated on import. */
+export const rosterTemplate = (collectNames: boolean) =>
+  collectNames
+    ? toCsv([
+        [...ROSTER_HEADER_WITH_NAME],
+        ['ATHE', 'ATHE-0101', 'Beispielname A'],
+        ['HAFE', '', ''],
+      ])
+    : toCsv([[...ROSTER_HEADER], ['ATHE', 'ATHE-0101'], ['HAFE', '']]);
