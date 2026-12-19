@@ -17,3 +17,8 @@ output "data_volume_id" {
 output "availability_zone" {
   value = var.availability_zone
 }
+
+output "secret_arns" {
+  description = "ingest and host secret container ARNs (no values)."
+  value       = { for k, s in aws_secretsmanager_secret.o11y : k => s.arn }
+}

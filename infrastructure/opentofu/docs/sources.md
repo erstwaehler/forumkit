@@ -1,6 +1,6 @@
 # Sources and assumptions (FK-003A)
 
-Checked 2026-12-17/18. These references support design choices; they do not
+Checked 2026-12-17/18 (pricing and billing behaviour 2026-12-19). These references support design choices; they do not
 prove anything was deployed.
 
 ## Sources
@@ -25,3 +25,21 @@ prove anything was deployed.
 - The ECS-optimized AL2023 ARM64 AMI SSM parameter and the AL2023 ARM64 parameter exist in `eu-central-1` (standard public parameters).
 - IAM condition keys used: `ecs:cluster` for ListTasks/DescribeTasks/DescribeContainerInstances, `aws:ResourceTag/Lifecycle` for destructive actions on taggable resources, `aws:RequestedRegion`. Where a key was not verified (for example disabling RDS deletion protection), the plan policy check enforces the rule instead of IAM.
 - Instance sizes, ACU bounds, task sizes, and scale caps are test assumptions, not measured capacity.
+- IAM condition keys added for the observability host (lifecycle contract v1): `kms:ResourceAliases` and `kms:EncryptionContext:aws:s3:arn` (bucket ARN, because the state bucket uses an S3 Bucket Key), `aws:TagKeys` and `aws:RequestTag/ForumKitO11yState` on `ec2:CreateTags`. They come from documentation and have not been exercised against IAM.
+
+## Pricing and billing behaviour
+
+Read 2026-12-19. Price values and offer publication dates are in the [cost model](cost-model.md#price-sources).
+
+| Fact | Source |
+| --- | --- |
+| No charge for KMS keys scheduled for deletion; the first and second rotations each add USD 1 per month | [AWS KMS pricing](https://aws.amazon.com/kms/pricing/) |
+| No charge for secrets marked for deletion | [Delete a Secrets Manager secret](https://docs.aws.amazon.com/secretsmanager/latest/userguide/manage_delete-secret.html) |
+| Parameter Store standard parameters and standard throughput have no additional charge | [Systems Manager pricing](https://aws.amazon.com/systems-manager/pricing/) |
+| Manual snapshots of a deleted Aurora cluster remain and are billed at full size; automated backups are deleted with the cluster unless retained, and retained ones are billed after one day | [Aurora storage and backup](https://docs.aws.amazon.com/AmazonRDS/latest/AuroraUserGuide/aurora-storage-backup.html), [Retaining automated backups](https://docs.aws.amazon.com/AmazonRDS/latest/AuroraUserGuide/Aurora.Managing.Backups.Retaining.html) |
+| S3 minimum storage durations and per-object archive metadata overhead | [S3 storage classes](https://docs.aws.amazon.com/AmazonS3/latest/userguide/storage-class-intro.html) |
+| EBS snapshot archive 90-day minimum | [Snapshot archive pricing](https://docs.aws.amazon.com/ebs/latest/userguide/snapshot-archive-pricing.html) |
+| Regional NAT gateway: billed per hour in each configured AZ; can take up to 60 minutes to expand | [Regional NAT gateways](https://docs.aws.amazon.com/vpc/latest/userguide/nat-gateways-regional.html), [VPC pricing](https://aws.amazon.com/vpc/pricing/) |
+| Egress-only internet gateway has no hourly charge | [Egress-only internet gateway](https://docs.aws.amazon.com/vpc/latest/userguide/egress-only-internet-gateway.html) |
+| `awsvpc` tasks on EC2 get no public IPv4; dual-stack tasks can use an egress-only internet gateway | [awsvpc task networking](https://docs.aws.amazon.com/AmazonECS/latest/developerguide/task-networking-awsvpc.html) |
+| Dual-stack endpoints for ECR, S3, SSM, Secrets Manager, KMS, STS, Logs, SQS; none documented for SSM Messages or EC2 Messages | [AWS services that support IPv6](https://docs.aws.amazon.com/vpc/latest/userguide/aws-ipv6-support.html), [ECR requests](https://docs.aws.amazon.com/AmazonECR/latest/userguide/ecr-requests.html) |

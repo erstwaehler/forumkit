@@ -7,8 +7,11 @@
 #   - Loki and Tempo buckets are versioned and have NO S3 Lifecycle
 #     expiration; only the lock-holding retention controller role may
 #     permanently delete object versions.
-#   - The backup bucket is versioned and private; manifests are written under
-#     manifests/, archives under archives/<operation_id>/.
+#   - The backup (archive) bucket is versioned and private. FK-003C writes
+#     forumkit-o11y/<env>/{manifests,assets,objects}/ (lifecycle contract v1).
+#   - Two secret containers without values: the OTLP ingest token (shared
+#     with applications) and the host secret (Grafana admin password and the
+#     Collector TLS key pair as one JSON document).
 #   - The data volume carries ForumKitO11yState=empty until the FK-003C host
 #     bootstrap changes it to `initialized` before the first write. The cloud
 #     controller's dead-mode no-data skip requires that tag to still be empty.
@@ -201,4 +204,18 @@ resource "aws_ebs_volume" "data" {
     # FK-003C's host bootstrap sets ForumKitO11yState=initialized.
     ignore_changes = [tags["ForumKitO11yState"]]
   }
+}
+
+# Secret containers only. No secret version is managed here, so no value
+# reaches state or plans; FK-003C's provisioning procedure writes them.
+resource "aws_secretsmanager_secret" "o11y" {
+  for_each = {
+    ingest = "OTLP ingest bearer token (plain string). Read by the host and by application task execution roles."
+    host   = "JSON {grafana_admin_password, ingest_tls_cert_pem, ingest_tls_key_pem}. Read by the observability host only."
+  }
+
+  name                    = "forumkit/${var.environment}/o11y/${each.key}"
+  description             = "ForumKit ${var.environment} observability: ${each.value} Value provisioned out of band."
+  kms_key_id              = aws_kms_key.o11y.arn
+  recovery_window_in_days = 30
 }

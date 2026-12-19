@@ -48,14 +48,19 @@ a repository setting outside this change.
 | Solver and Mailer Lambda adapters, build and artifact upload with SHA-256 | Workers are gated on real artifacts |
 | Mailer SES transport (after external SES production approval) | Mailer is Mailpit-only today |
 | Public Identity callback design and review | `identity_public_callback` stays false until done |
-| Bun span export to the Collector | Collector endpoint is wired via `OTEL_EXPORTER_OTLP_ENDPOINT` |
+| Bun span export to the Collector over TLS with the bearer token from `forumkit/<env>/o11y/ingest` | Collector endpoint is wired via `OTEL_EXPORTER_OTLP_ENDPOINT` (`https://…:4318`) |
 
 ## FK-003C (observability)
 
-- Implement `scripts/o11y/controller` with the contract in [interfaces](interfaces.md#o11y-controller-contract-proposed-for-fk-003c), or propose changes.
-- Supply `host_user_data_base64`, `image_repository_arns`, and `retention_controller_role_arns`. The retention controller role must match a pattern in `version_admin_principal_arns`.
-- Set `ForumKitO11yState=initialized` on the data volume before the first write.
-- Use `scripts/cloud/operation-lock` and `environment-control get` for every state-changing O11y command.
+Adopt [lifecycle contract v1](lifecycle-contract.md) or propose changes. The
+nine changes it needs are listed under
+[Changes FK-003C needs](lifecycle-contract.md#changes-fk-003c-needs). In short:
+v1 envelope, flag-based lock CLI calls, nested freeze flags, parent handle
+validation through the lock object, host IDs in manifests, two secrets
+instead of four, the `/usr/local/bin/forumkit-o11y` wrapper with Bun, the
+`ForumKitO11yState=initialized` tag, and an `https://` Collector endpoint.
+Also supply `host_user_data_base64`, `image_repository_arns`, and
+`retention_controller_role_arns` (matching `version_admin_principal_arns`).
 
 ## Documentation outside this boundary
 

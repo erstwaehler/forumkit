@@ -7,7 +7,7 @@ output "collector_dns_name" {
 }
 
 output "collector_otlp_http_endpoint" {
-  value = "http://collector.${var.private_zone_name}:4318"
+  value = "https://collector.${var.private_zone_name}:4318"
 }
 
 output "instance_id" {

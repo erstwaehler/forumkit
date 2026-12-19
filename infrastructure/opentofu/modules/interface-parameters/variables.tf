@@ -10,7 +10,7 @@ variable "boundary" {
   description = "Publishing state boundary."
   type        = string
   validation {
-    condition     = contains(["bootstrap", "app-persistent", "app-runtime", "o11y-persistent", "o11y-runtime"], var.boundary)
+    condition     = contains(["bootstrap", "app-persistent", "app-runtime", "o11y-persistent", "o11y-runtime", "o11y"], var.boundary)
     error_message = "boundary must name a ForumKit state boundary."
   }
 }
@@ -20,8 +20,12 @@ variable "values" {
   type        = map(string)
 
   validation {
-    condition     = alltrue([for k in keys(var.values) : can(regex("^[a-z0-9][a-z0-9-]*$", k))])
-    error_message = "Interface names must be lowercase kebab-case."
+    # `o11y` is the host-facing boundary of lifecycle contract v1, whose
+    # names FK-003C reads as snake_case; every other boundary is kebab-case.
+    condition = alltrue([
+      for k in keys(var.values) : can(regex(var.boundary == "o11y" ? "^[a-z0-9][a-z0-9_]*$" : "^[a-z0-9][a-z0-9-]*$", k))
+    ])
+    error_message = "Interface names must be lowercase kebab-case (snake_case for the o11y boundary)."
   }
 
   validation {
@@ -40,8 +44,8 @@ variable "values" {
             "^forumkit-[a-z0-9-]+$",
             "^forumkit/[a-z0-9/-]+$",
             "^/forumkit/[a-z0-9/-]+$",
-            "^http://collector\\.[a-z0-9.-]+\\.internal:4318$",
-            "^(dead|slim|live|true|false)$",
+            "^https://collector\\.[a-z0-9.-]+\\.internal:4318$",
+            "^(dead|slim|live|true|false|dev|prod)$",
           ] : can(regex(shape, e))
         ])
       ]

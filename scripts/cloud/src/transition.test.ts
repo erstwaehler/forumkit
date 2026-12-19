@@ -354,6 +354,26 @@ describe('mode transitions', () => {
     expect(lock(h)?.state).toBe('released');
   });
 
+  test('FK-003C recovery_required (exit 7) keeps the lock and does not roll back', async () => {
+    const h = harness();
+    await converge(h, 'slim');
+    h.o11y.running();
+    h.o11y.freezeError = fail(
+      'o11y-recovery-required',
+      'restart after failed freeze did not complete',
+    );
+    h.approveEveryDigestInThisTest = true;
+    const applies = h.tofu.applied.length;
+    const result = await run(runTransition(h.deps(), { target: 'dead', kind: 'transition' }));
+    expect(Result.isFailure(result) && result.failure.code).toBe('o11y-recovery-required');
+    const j = journal(h, 'op-2');
+    expect(j.outcome).toBe('recovery_required');
+    expect(j.rollback_pending).toBe(false);
+    // Only the forward steps before the freeze were applied; nothing after it.
+    expect(h.tofu.applied.slice(applies).some((a) => a.root === 'o11y-runtime')).toBe(false);
+    expect(lock(h)?.state).toBe('held');
+  });
+
   test('a health failure after scale-up rolls back to dead and verifies the dead invariant', async () => {
     const h = harness();
     h.aws.unhealthy = true;

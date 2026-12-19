@@ -164,7 +164,7 @@ variable "identity_public_callback" {
 }
 
 variable "collector_endpoint" {
-  description = "Private OTLP endpoint (http://collector.<zone>:4318) from the o11y-runtime interface, or null."
+  description = "Private OTLP endpoint (https://collector.<zone>:4318, TLS plus bearer token) from the o11y-runtime interface, or null."
   type        = string
   default     = null
 }

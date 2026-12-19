@@ -90,8 +90,9 @@ The same commands accept `prod`. The `just cloud...` forms work once the root
 - [Network, ingress, egress, Aurora, TLS](docs/network.md)
 - [Deployment procedure, images, database initialization](docs/deployment.md)
 - [Jobs, queues, worker gates](docs/jobs.md)
-- [Shared interfaces for FK-003C](docs/interfaces.md)
-- [Dated cost model](docs/cost-model.md)
+- [Shared interfaces](docs/interfaces.md) and [lifecycle contract v1 with FK-003C](docs/lifecycle-contract.md)
+- [Dated cost model, cheaper idle options, egress comparison](docs/cost-model.md)
+- [First Development bootstrap and plan (proposal)](docs/first-dev-apply.md)
 - [Sources and assumptions](docs/sources.md)
 - [Integration notes (changes outside this boundary)](docs/integration-notes.md)
 

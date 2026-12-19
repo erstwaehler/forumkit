@@ -16,6 +16,9 @@ mock_provider "aws" {
   mock_resource "aws_s3_bucket" {
     defaults = { arn = "arn:aws:s3:::forumkit-dev-o11y-mock-111111111111" }
   }
+  mock_resource "aws_secretsmanager_secret" {
+    defaults = { arn = "arn:aws:secretsmanager:eu-central-1:111111111111:secret:forumkit/dev/o11y/mock-AAAAAA" }
+  }
   mock_resource "aws_ebs_volume" {
     defaults = { id = "vol-0a000000000000001" }
   }

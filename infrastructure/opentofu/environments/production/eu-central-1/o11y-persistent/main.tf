@@ -51,5 +51,31 @@ module "interfaces" {
     "backups-bucket"     = module.storage.bucket_names["backups"]
     "data-volume-id"     = module.storage.data_volume_id
     "availability-zone"  = module.storage.availability_zone
+    "secret-ingest-arn"  = module.storage.secret_arns["ingest"]
+    "secret-host-arn"    = module.storage.secret_arns["host"]
+  }
+}
+
+# Host-facing parameters (lifecycle contract v1, FK-003C names). The host
+# reads only /forumkit/<env>/interfaces/o11y/*. One KMS key protects Loki,
+# Tempo, and the archive; the names stay separate so they can diverge.
+module "host_interfaces" {
+  source = "../../../../modules/interface-parameters"
+
+  environment = local.environment
+  boundary    = "o11y"
+
+  values = {
+    "environment"             = local.environment
+    "loki_bucket"             = module.storage.bucket_names["loki"]
+    "loki_kms_key_arn"        = module.storage.kms_key_arn
+    "tempo_bucket"            = module.storage.bucket_names["tempo"]
+    "tempo_kms_key_arn"       = module.storage.kms_key_arn
+    "archive_bucket"          = module.storage.bucket_names["backups"]
+    "archive_prefix"          = "forumkit-o11y"
+    "archive_kms_key_arn"     = module.storage.kms_key_arn
+    "control_bucket"          = "forumkit-${local.environment}-tfstate-${var.account_id}"
+    "ingest_token_secret_arn" = module.storage.secret_arns["ingest"]
+    "host_secret_arn"         = module.storage.secret_arns["host"]
   }
 }

@@ -118,3 +118,48 @@ run "rejects_free_form_text" {
 
   expect_failures = [var.values]
 }
+
+# Lifecycle contract v1: the host-facing o11y boundary uses FK-003C's
+# snake_case names; other boundaries stay kebab-case.
+run "accepts_o11y_host_contract_names" {
+  command = plan
+
+  variables {
+    boundary = "o11y"
+    values = {
+      "environment"             = "dev"
+      "loki_bucket"             = "forumkit-dev-o11y-loki-111111111111"
+      "archive_prefix"          = "forumkit-o11y"
+      "control_bucket"          = "forumkit-dev-tfstate-111111111111"
+      "ingest_token_secret_arn" = "arn:aws:secretsmanager:eu-central-1:111111111111:secret:forumkit/dev/o11y/ingest-AAAAAA"
+      "collector_endpoint"      = "https://collector.dev.forumkit.internal:4318"
+      "collector_private_dns"   = "collector.dev.forumkit.internal"
+    }
+  }
+
+  assert {
+    condition     = output.prefix == "/forumkit/dev/interfaces/o11y"
+    error_message = "The o11y boundary must publish under /forumkit/<env>/interfaces/o11y."
+  }
+}
+
+run "rejects_snake_case_outside_o11y" {
+  command = plan
+
+  variables {
+    values = { "loki_bucket" = "forumkit-dev-o11y-loki-111111111111" }
+  }
+
+  expect_failures = [var.values]
+}
+
+run "rejects_plaintext_collector_endpoint" {
+  command = plan
+
+  variables {
+    boundary = "o11y"
+    values   = { "collector_endpoint" = "http://collector.dev.forumkit.internal:4318" }
+  }
+
+  expect_failures = [var.values]
+}

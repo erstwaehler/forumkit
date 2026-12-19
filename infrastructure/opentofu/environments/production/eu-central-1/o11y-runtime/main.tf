@@ -96,7 +96,12 @@ module "host" {
     tempo   = local.s["tempo-bucket-arn"]
     backups = local.s["backups-bucket-arn"]
   }
-  kms_key_arn           = local.s["kms-key-arn"]
+  kms_key_arn = local.s["kms-key-arn"]
+  secret_arns = {
+    ingest = local.s["secret-ingest-arn"]
+    host   = local.s["secret-host-arn"]
+  }
+  control_bucket_arn    = "arn:aws:s3:::forumkit-${local.environment}-tfstate-${var.account_id}"
   data_volume_id        = local.s["data-volume-id"]
   ecr_repository_arns   = var.image_repository_arns
   instance_type         = local.o11y.instance_type
@@ -120,4 +125,16 @@ module "interfaces" {
     },
     module.host.instance_id == null ? {} : { "instance-id" = module.host.instance_id },
   )
+}
+
+module "host_interfaces" {
+  source = "../../../../modules/interface-parameters"
+
+  environment = local.environment
+  boundary    = "o11y"
+
+  values = {
+    "collector_private_dns" = module.host.collector_dns_name
+    "collector_endpoint"    = module.host.collector_otlp_http_endpoint
+  }
 }

@@ -97,3 +97,21 @@ variable "host_user_data_base64" {
   type        = string
   default     = null
 }
+
+variable "secret_arns" {
+  description = "Observability secret containers from o11y-persistent: ingest and host."
+  type        = map(string)
+  validation {
+    condition     = toset(keys(var.secret_arns)) == toset(["ingest", "host"])
+    error_message = "secret_arns must contain exactly ingest and host."
+  }
+}
+
+variable "control_bucket_arn" {
+  description = "Bootstrap state bucket. The host may read only environment-control/<env>.json and locks/<env>.json."
+  type        = string
+  validation {
+    condition     = can(regex("^arn:aws:s3:::forumkit-(dev|prod)-tfstate-[0-9]{12}$", var.control_bucket_arn))
+    error_message = "control_bucket_arn must be the ForumKit state bucket ARN."
+  }
+}

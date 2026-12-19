@@ -64,6 +64,8 @@ override_data {
       "/forumkit/prod/interfaces/o11y-persistent/tempo-bucket-arn",
       "/forumkit/prod/interfaces/o11y-persistent/backups-bucket-arn",
       "/forumkit/prod/interfaces/o11y-persistent/data-volume-id",
+      "/forumkit/prod/interfaces/o11y-persistent/secret-ingest-arn",
+      "/forumkit/prod/interfaces/o11y-persistent/secret-host-arn",
     ]
     values = [
       "eu-central-1b",
@@ -72,6 +74,8 @@ override_data {
       "arn:aws:s3:::forumkit-prod-o11y-tempo-222222222222",
       "arn:aws:s3:::forumkit-prod-o11y-backups-222222222222",
       "vol-0a000000000000001",
+      "arn:aws:secretsmanager:eu-central-1:222222222222:secret:forumkit/prod/o11y/ingest-AAAAAA",
+      "arn:aws:secretsmanager:eu-central-1:222222222222:secret:forumkit/prod/o11y/host-AAAAAA",
     ]
   }
 }
@@ -136,4 +140,23 @@ run "rejects_running_host_while_dead" {
   }
 
   expect_failures = [terraform_data.host_guard]
+}
+
+run "publishes_tls_collector_endpoint_for_the_host_contract" {
+  command = plan
+
+  variables {
+    host_state = "absent"
+    cloud_mode = "dead"
+  }
+
+  assert {
+    condition     = module.host.collector_otlp_http_endpoint == "https://collector.prod.forumkit.internal:4318"
+    error_message = "Applications must send OTLP over TLS (lifecycle contract v1)."
+  }
+
+  assert {
+    condition     = module.host_interfaces.prefix == "/forumkit/prod/interfaces/o11y"
+    error_message = "Host-facing names must be published on the o11y boundary."
+  }
 }

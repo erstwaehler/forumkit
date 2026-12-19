@@ -17,12 +17,15 @@
 # private /metrics listener. Nothing here has a public IP or listener.
 
 data "aws_partition" "current" {}
+data "aws_caller_identity" "current" {}
 
 locals {
   name    = "forumkit-${var.environment}-o11y"
   exists  = var.host_state != "absent"
   otlp    = { grpc = 4317, http = 4318 }
   app_sgs = var.application_security_group_ids
+
+  archive_prefix = "forumkit-o11y/${var.environment}"
 }
 
 resource "terraform_data" "guards" {
@@ -142,10 +145,98 @@ data "aws_iam_policy_document" "host" {
     ])
   }
 
+  # Archive: write new objects and read back under this environment's prefix
+  # only. No delete permission; the retention controller is a separate role.
   statement {
-    sid       = "WriteBackups"
-    actions   = ["s3:PutObject", "s3:GetObject", "s3:GetObjectVersion", "s3:ListBucket", "s3:ListBucketVersions"]
-    resources = [var.bucket_arns["backups"], "${var.bucket_arns["backups"]}/*"]
+    sid       = "ArchiveWriteAndReadBack"
+    actions   = ["s3:PutObject", "s3:GetObject", "s3:GetObjectVersion", "s3:AbortMultipartUpload"]
+    resources = ["${var.bucket_arns["backups"]}/${local.archive_prefix}/*"]
+  }
+
+  statement {
+    sid       = "ArchiveList"
+    actions   = ["s3:ListBucket", "s3:ListBucketVersions", "s3:ListBucketMultipartUploads"]
+    resources = [var.bucket_arns["backups"]]
+    condition {
+      test     = "StringLike"
+      variable = "s3:prefix"
+      values   = ["${local.archive_prefix}/*"]
+    }
+  }
+
+  statement {
+    sid       = "ArchiveNoDelete"
+    effect    = "Deny"
+    actions   = ["s3:DeleteObject", "s3:DeleteObjectVersion"]
+    resources = ["${var.bucket_arns["backups"]}/*"]
+  }
+
+  # Lifecycle contract v1: start-guard reads the desired mode; a nested
+  # operation validates the Cloud owner handle against the lock record. The
+  # host never writes either object.
+  statement {
+    sid     = "ReadDesiredModeAndLock"
+    actions = ["s3:GetObject"]
+    resources = [
+      "${var.control_bucket_arn}/environment-control/${var.environment}.json",
+      "${var.control_bucket_arn}/locks/${var.environment}.json",
+    ]
+  }
+
+  statement {
+    sid       = "DecryptControlObjectsViaS3"
+    actions   = ["kms:Decrypt"]
+    resources = ["arn:${data.aws_partition.current.partition}:kms:eu-central-1:${data.aws_caller_identity.current.account_id}:key/*"]
+    # Identified by the bootstrap alias, so no key ARN has to be passed in.
+    condition {
+      test     = "ForAnyValue:StringEquals"
+      variable = "kms:ResourceAliases"
+      values   = ["alias/forumkit-${var.environment}-tfstate"]
+    }
+    condition {
+      test     = "StringEquals"
+      variable = "kms:ViaService"
+      values   = ["s3.eu-central-1.amazonaws.com"]
+    }
+    # The state bucket uses an S3 Bucket Key, so the context is the bucket.
+    condition {
+      test     = "StringEquals"
+      variable = "kms:EncryptionContext:aws:s3:arn"
+      values   = [var.control_bucket_arn]
+    }
+  }
+
+  statement {
+    sid     = "ReadO11yInterfaceParameters"
+    actions = ["ssm:GetParameter", "ssm:GetParameters", "ssm:GetParametersByPath"]
+    resources = [
+      "arn:${data.aws_partition.current.partition}:ssm:eu-central-1:${data.aws_caller_identity.current.account_id}:parameter/forumkit/${var.environment}/interfaces/o11y",
+      "arn:${data.aws_partition.current.partition}:ssm:eu-central-1:${data.aws_caller_identity.current.account_id}:parameter/forumkit/${var.environment}/interfaces/o11y/*",
+    ]
+  }
+
+  statement {
+    sid       = "ReadHostSecrets"
+    actions   = ["secretsmanager:GetSecretValue"]
+    resources = values(var.secret_arns)
+  }
+
+  # FK-003C marks the data volume before the first write; Cloud's no-data
+  # skip depends on that tag. Only this key and value on this volume.
+  statement {
+    sid       = "MarkDataVolumeInitialized"
+    actions   = ["ec2:CreateTags"]
+    resources = ["arn:${data.aws_partition.current.partition}:ec2:eu-central-1:${data.aws_caller_identity.current.account_id}:volume/${var.data_volume_id}"]
+    condition {
+      test     = "ForAllValues:StringEquals"
+      variable = "aws:TagKeys"
+      values   = ["ForumKitO11yState"]
+    }
+    condition {
+      test     = "StringEquals"
+      variable = "aws:RequestTag/ForumKitO11yState"
+      values   = ["initialized"]
+    }
   }
 
   statement {

@@ -240,6 +240,8 @@ function transition(
 }
 
 export interface FenceRequest {
+  /** When set, the held lock must belong to this operation (resume, never a different operation). */
+  readonly operationId?: string;
   readonly priorExecutionId: string;
   readonly newExecutionId: string;
   readonly owner: string;
@@ -266,6 +268,11 @@ export function fence(
       return yield* Effect.fail(fail('stale-lock-unproven', 'There is no held lock to fence.'));
     }
     const { record, etag } = current;
+    if (request.operationId !== undefined && record.operation_id !== request.operationId) {
+      return yield* Effect.fail(
+        fail('stale-lock-unproven', 'The held lock belongs to a different operation.'),
+      );
+    }
     if (record.execution_id !== request.priorExecutionId) {
       return yield* Effect.fail(
         fail(

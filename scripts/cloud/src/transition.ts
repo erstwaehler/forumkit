@@ -705,6 +705,10 @@ function drive(ctx: Ctx): Effect.Effect<RunResult, CloudError> {
     const error = first.failure;
     if (PASS_THROUGH.has(error.code)) return yield* Effect.fail(error);
     if (error.code === 'approval-required') return yield* pauseFor(ctx, error);
+    // FK-003C reported recovery_required: its intake stays closed and the
+    // shared lock stays held. Rolling back would restart the host it is
+    // recovering, so stop here and let an operator run recovery.
+    if (error.code === 'o11y-recovery-required') return yield* recoveryRequired(ctx, error);
 
     const inRollback = ctx.handle.journal.rollback_pending;
     if (!inRollback && !ctx.handle.journal.mutated) {

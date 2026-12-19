@@ -49,7 +49,7 @@ locals {
     core     = { min = 2, max = 6 }
   }
 
-  o11y_endpoints_without_nat = ["ssm", "ssmmessages", "ec2messages", "ecr.api", "ecr.dkr"]
+  o11y_endpoints_without_nat = ["ssm", "ssmmessages", "ec2messages", "ecr.api", "ecr.dkr", "secretsmanager"]
 
   o11y = {
     instance_type  = "t4g.large"

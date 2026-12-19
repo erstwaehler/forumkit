@@ -52,7 +52,7 @@ locals {
 
   # Observability host without NAT (slim): AWS APIs through interface
   # endpoints in the observability AZ only while the host runs.
-  o11y_endpoints_without_nat = ["ssm", "ssmmessages", "ec2messages", "ecr.api", "ecr.dkr"]
+  o11y_endpoints_without_nat = ["ssm", "ssmmessages", "ec2messages", "ecr.api", "ecr.dkr", "secretsmanager"]
 
   o11y = {
     instance_type  = "t4g.medium"
