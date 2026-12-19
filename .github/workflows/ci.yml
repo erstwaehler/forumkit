@@ -77,6 +77,49 @@ jobs:
       - name: Run Rust tests
         run: cargo test --workspace --locked
 
+  lifecycle:
+    # FK-003D: offline lifecycle gates. No AWS credentials, no OIDC, no containers, no network beyond the
+    # OpenTofu provider registry used by `tofu init -backend=false`.
+    name: Lifecycle contracts and offline OpenTofu
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      AWS_EC2_METADATA_DISABLED: 'true'
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: 1.4.4
+
+      - name: Set up OpenTofu
+        uses: opentofu/setup-opentofu@a1320f892987e89d278cc92dc5adc984fb93aca4 # v2.0.2
+        with:
+          tofu_version: 1.11.5
+          tofu_wrapper: false
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Native runner unit tests (live-PostgreSQL cases skip without initdb)
+        run: bun test tests/local-dev
+
+      - name: Cloud lifecycle controller tests
+        run: bun test scripts/cloud
+
+      - name: Observability lifecycle tests (adapter runs FK-003A's real lock CLI code)
+        run: bun test scripts/o11y/test
+
+      - name: Cross-component freeze blocks teardown (forumkit-lifecycle/v1)
+        run: bun test tests/lifecycle
+
+      - name: Offline OpenTofu fmt, validate and mocked plans
+        run: bun scripts/cloud/src/offline-check.ts
+
   integration:
     name: PostgreSQL, Identity and native gRPC
     runs-on: ubuntu-latest

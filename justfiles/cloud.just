@@ -1,13 +1,11 @@
 # FK-003A AWS lifecycle recipes.
 #
-# Not imported by the root Justfile yet (integration owns that). Until then:
-#   just --justfile justfiles/cloud.just --working-directory . cloud-status dev
+# Imported by the root Justfile (FK-003D): `just cloud-status dev`, `just cloud-check`.
+# The root sets `shell` (bash -euo pipefail); imported files may not redefine it.
 #
 # Every mutating recipe plans first and requires an explicit approval of each
 # plan digest. There is no auto-approve. `cloud-destroy` reconciles application
 # runtime to dead only; it never deletes persistent data, keys, backups, or state.
-
-set shell := ["bash", "-euo", "pipefail", "-c"]
 
 cloud_cli := "scripts/cloud/cloud"
 

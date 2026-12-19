@@ -1,6 +1,6 @@
-# Direct invocation until root integration: just --justfile justfiles/local.just dev
-set working-directory := '..'
-set dotenv-load := false
+# FK-003B native runner, imported by the root Justfile (FK-003D): `just local-setup`, `just dev`.
+# Recipes run from the repository root. The root loads `.env` for the Compose recipes; the native runner ignores it
+# because it builds every child environment from an allowlist (scripts/local-dev/model.ts baseEnvironment).
 
 # Optional flags: --reconfigure-admin (replace saved admin settings from FK_LOCAL_PG*), --rotate-secrets
 local-setup *flags:
@@ -23,3 +23,12 @@ dev-clean confirmation='':
 
 dev-down-all:
     scripts/local-dev/run down-all
+
+# Optional trace export from Core/Solver/Mailer to the local observability stack (`just o11y dev up` first).
+# Explicit and per worktree; restart the services after changing it.
+dev-telemetry action='status':
+    bun --no-env-file scripts/local-dev/telemetry.ts {{quote(action)}}
+
+# Synthetic telemetry canary: one GetServiceInfo call with a fresh trace ID, then wait for that trace in Tempo.
+dev-telemetry-canary:
+    bun --no-env-file tests/canary/telemetry-canary.ts

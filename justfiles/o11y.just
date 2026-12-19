@@ -1,16 +1,14 @@
 # Self-hosted observability lifecycle (FK-003C). Optional: nothing here is part of `just dev`.
 #
-# The root Justfile adopts this file in a later integration change with:
-#     mod o11y 'justfiles/o11y.just'
-# after which `just o11y dev up` works. Until then run it directly:
-#     just --justfile justfiles/o11y.just dev up
+# The root Justfile mounts this file as a module (FK-003D): `just o11y dev up`, `just o11y test`.
+# Paths use source_directory(), which is this file's directory both as a module and when run directly.
 #
 # `dev` runs the local stack with a filesystem archive that simulates S3. `prod` is plan-only in FK-003C
 # (no AWS access): add --dry-run; mutations without it exit 3 (prod_execution_pending) or 6 (no approval).
 
 set shell := ["bash", "-euo", "pipefail", "-c"]
 
-root := justfile_directory() / ".."
+root := source_directory() / ".."
 cli := root / "scripts/o11y/src/cli.ts"
 
 default:
