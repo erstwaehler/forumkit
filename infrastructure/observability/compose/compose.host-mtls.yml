@@ -1,0 +1,7 @@
+# Optional: also require a client certificate signed by the private ingestion CA (adds to compose.host.yml).
+services:
+  otel-collector:
+    command: !override
+      - --config=/etc/otelcol/common.yaml
+      - --config=/etc/otelcol/host.yaml
+      - --config=/etc/otelcol/host-mtls.overlay.yaml

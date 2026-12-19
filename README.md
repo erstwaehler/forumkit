@@ -17,20 +17,22 @@ Compose provider. Buf is installed with the Bun workspace. Then run:
 
 ```bash
 just setup
-just dev
+just dev-compose
 ```
 
 TypeScript services and tooling run with Bun and use Effect for asynchronous
 operations and resource lifecycles. A Node.js runtime is not required.
 
-Open <http://forumkit.localhost:8080>. `just dev` builds the local containers,
+Open <http://forumkit.localhost:8080>. `just dev-compose` builds the local containers,
 runs the Core and identity migrations, and starts the web app, Core Service,
 identity service, PostgreSQL, and Traefik. Development values in `.env.example`
 are local-only placeholders and must never be reused outside a developer
 machine.
 
-See [local development](docs/operations/local-development.md) for tool setup,
-commands, and troubleshooting.
+`just dev` runs the same services natively, without containers, as an isolated
+stack per worktree. It needs a one-time `just local-setup` and the prerequisites
+listed in [local development](docs/operations/local-development.md), which also
+covers tool setup, commands, and troubleshooting.
 
 ## Repository map
 

@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+# ForumKit FK-003C interface called by FK-003A (scripts/cloud/src/adapters/o11y.ts).
+# See infrastructure/monitoring/CONTRACT.md. stdout is exactly one JSON document; errors go to stderr.
+set -euo pipefail
+exec bun "$(dirname "$(readlink -f "$0")")/src/controller-cli.ts" "$@"

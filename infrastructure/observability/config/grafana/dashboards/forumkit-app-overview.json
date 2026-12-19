@@ -1,0 +1,178 @@
+{
+  "uid": "forumkit-app-overview",
+  "title": "ForumKit Application Overview",
+  "tags": [
+    "forumkit",
+    "application"
+  ],
+  "schemaVersion": 42,
+  "version": 1,
+  "editable": false,
+  "refresh": "30s",
+  "timezone": "browser",
+  "time": {
+    "from": "now-1h",
+    "to": "now"
+  },
+  "panels": [
+    {
+      "id": 1,
+      "title": "Core RPC requests",
+      "type": "timeseries",
+      "gridPos": {
+        "x": 0,
+        "y": 0,
+        "w": 12,
+        "h": 8
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "forumkit-prometheus"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "forumkit-prometheus"
+          },
+          "expr": "service_method:forumkit_rpc_request_duration_seconds_count:rate5m",
+          "legendFormat": "{{service}} / {{method}}",
+          "instant": false,
+          "range": true
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "reqps"
+        },
+        "overrides": []
+      },
+      "description": "Five-minute request rate by service and method."
+    },
+    {
+      "id": 2,
+      "title": "Core RPC latency",
+      "type": "timeseries",
+      "gridPos": {
+        "x": 12,
+        "y": 0,
+        "w": 12,
+        "h": 8
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "forumkit-prometheus"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "forumkit-prometheus"
+          },
+          "expr": "service_method:forumkit_rpc_request_duration_seconds:p50_5m",
+          "legendFormat": "{{service}} / {{method}} p50",
+          "instant": false,
+          "range": true
+        },
+        {
+          "refId": "B",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "forumkit-prometheus"
+          },
+          "expr": "service_method:forumkit_rpc_request_duration_seconds:p95_5m",
+          "legendFormat": "{{service}} / {{method}} p95",
+          "instant": false,
+          "range": true
+        },
+        {
+          "refId": "C",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "forumkit-prometheus"
+          },
+          "expr": "service_method:forumkit_rpc_request_duration_seconds:p99_5m",
+          "legendFormat": "{{service}} / {{method}} p99",
+          "instant": false,
+          "range": true
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s"
+        },
+        "overrides": []
+      },
+      "description": "Quantiles from five-minute bucket rates by service and method."
+    },
+    {
+      "id": 3,
+      "title": "RPC errors",
+      "type": "text",
+      "gridPos": {
+        "x": 0,
+        "y": 8,
+        "w": 24,
+        "h": 3
+      },
+      "options": {
+        "mode": "markdown",
+        "content": "Not instrumented: no gRPC status label/error counter"
+      }
+    },
+    {
+      "id": 4,
+      "title": "Core trace search",
+      "type": "table",
+      "gridPos": {
+        "x": 0,
+        "y": 11,
+        "w": 24,
+        "h": 10
+      },
+      "datasource": {
+        "type": "tempo",
+        "uid": "forumkit-tempo"
+      },
+      "description": "Traces containing a Core span. Service and name are from the trace root.",
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "tempo",
+            "uid": "forumkit-tempo"
+          },
+          "queryType": "traceql",
+          "tableType": "traces",
+          "query": "{ resource.service.name = \"forumkit-core\" }",
+          "limit": 20,
+          "spanLimit": 1
+        }
+      ],
+      "transformations": [
+        {
+          "id": "filterFieldsByName",
+          "options": {
+            "include": {
+              "names": [
+                "traceID",
+                "traceService",
+                "traceName",
+                "traceDuration"
+              ]
+            }
+          }
+        }
+      ],
+      "options": {
+        "showHeader": true
+      },
+      "fieldConfig": {
+        "defaults": {},
+        "overrides": []
+      }
+    }
+  ]
+}

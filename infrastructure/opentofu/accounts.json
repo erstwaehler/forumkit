@@ -1,0 +1,16 @@
+{
+  "schema": 1,
+  "region": "eu-central-1",
+  "environments": {
+    "dev": {
+      "account_id": null,
+      "state_kms_key_arn": null,
+      "directory": "development"
+    },
+    "prod": {
+      "account_id": null,
+      "state_kms_key_arn": null,
+      "directory": "production"
+    }
+  }
+}

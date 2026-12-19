@@ -1,6 +1,6 @@
 # Cost model and operating modes
 
-Status: planning model, not an AWS quote. The complete state and transition design is in [FK-003](fk-003.md). Prices vary by Frankfurt usage, retention, traffic, endpoint selection, support plan, and tax. Do not model unverified credits or Free Tier eligibility.
+Status: planning model, not an AWS quote. The dated per-mode prices are in [`infrastructure/opentofu/docs/cost-model.md`](../../infrastructure/opentofu/docs/cost-model.md); the first test's bounds are in [first AWS Development test](../operations/aws-dev-first-test.md). The complete state and transition design is in [FK-003](fk-003.md). Prices vary by Frankfurt usage, retention, traffic, endpoint selection, support plan, and tax. Do not model unverified credits or Free Tier eligibility.
 
 ## Cost by mode
 

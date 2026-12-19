@@ -1,0 +1,150 @@
+{
+  "started_at": "2026-12-19T15:57:24.069Z",
+  "steps": [
+    {
+      "name": "up",
+      "seconds": 92.3
+    },
+    {
+      "name": "seed",
+      "seconds": 50.1
+    },
+    {
+      "name": "A:kill-freeze-during-archive",
+      "seconds": 77.8
+    },
+    {
+      "name": "A:resume-freeze",
+      "seconds": 2
+    },
+    {
+      "name": "A:restore-resumed-manifest",
+      "seconds": 84.7
+    },
+    {
+      "name": "A:up-from-frozen-data",
+      "seconds": 64.4
+    },
+    {
+      "name": "B:kill-backup-while-quiesced",
+      "seconds": 6
+    },
+    {
+      "name": "B:recover",
+      "seconds": 6.9
+    },
+    {
+      "name": "B:backup-after-recovery",
+      "seconds": 132.4
+    }
+  ],
+  "checks": [
+    {
+      "name": "A:journal-shows-interrupted-archive",
+      "ok": true,
+      "detail": "phases: intake_closed=done loki_flush=done baseline=done tempo_drain=done services_stopped=done inventory=done archive=in_progress"
+    },
+    {
+      "name": "A:lock-left-held-by-dead-writer",
+      "ok": true,
+      "detail": "lock.json present"
+    },
+    {
+      "name": "A:no-manifest-published",
+      "ok": true,
+      "detail": "archive has no manifest"
+    },
+    {
+      "name": "A:status-reports-in-progress",
+      "ok": true,
+      "detail": "crash-freeze-a"
+    },
+    {
+      "name": "A:competing-mutation-refused",
+      "ok": true,
+      "detail": "exit 4 lock_held"
+    },
+    {
+      "name": "A:up-refused-while-incomplete",
+      "ok": true,
+      "detail": "exit 4 lock_held"
+    },
+    {
+      "name": "A:resume-succeeds",
+      "ok": true,
+      "detail": "exit 0"
+    },
+    {
+      "name": "A:fencing-generation-advanced",
+      "ok": true,
+      "detail": "2 -> 5"
+    },
+    {
+      "name": "A:runtime-removed-after-verified-manifest",
+      "ok": true,
+      "detail": "no service running"
+    },
+    {
+      "name": "A:single-manifest",
+      "ok": true,
+      "detail": "exactly one manifest"
+    },
+    {
+      "name": "A:restore-replays-baseline",
+      "ok": true,
+      "detail": "20 checks, 8 probes"
+    },
+    {
+      "name": "A:telemetry-survived-kill-and-resume",
+      "ok": true,
+      "detail": "3 traces served after up"
+    },
+    {
+      "name": "B:intake-closed-after-crash",
+      "ok": true,
+      "detail": "collector stopped"
+    },
+    {
+      "name": "B:ingestion-endpoint-down",
+      "ok": true,
+      "detail": "connection refused while intake is closed"
+    },
+    {
+      "name": "B:recover-succeeds",
+      "ok": true,
+      "detail": "exit 0"
+    },
+    {
+      "name": "B:all-services-running",
+      "ok": true,
+      "detail": "every service running"
+    },
+    {
+      "name": "B:intake-reopened",
+      "ok": true,
+      "detail": "a new synthetic trace was accepted and queried"
+    },
+    {
+      "name": "B:no-manifest-from-crashed-backup",
+      "ok": true,
+      "detail": "still exactly the one manifest from A"
+    },
+    {
+      "name": "B:journal-settled",
+      "ok": true,
+      "detail": "outcome aborted"
+    },
+    {
+      "name": "B:lock-released",
+      "ok": true,
+      "detail": "lock.json removed"
+    },
+    {
+      "name": "B:normal-backup-succeeds",
+      "ok": true,
+      "detail": "exit 0"
+    }
+  ],
+  "finished_at": "2026-12-19T16:06:40.664Z",
+  "passed": true
+}

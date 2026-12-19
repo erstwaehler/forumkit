@@ -1,6 +1,16 @@
 set dotenv-load := true
 set shell := ["bash", "-euo", "pipefail", "-c"]
 
+# FK-003D: one root entry point for the three lifecycles.
+#   Native development (FK-003B): `just local-setup`, `just dev [service]`, `just dev-list|dev-logs|dev-down|dev-clean|dev-down-all`.
+#   Compose development (previous default): `just dev-compose`, `just dev-compose-email`, `just dev-compose-observe`.
+#   Cloud lifecycle (FK-003A): `just cloud-check` (offline); mutating cloud recipes need a reviewed plan and approval.
+#   Observability (FK-003C, optional): `just o11y dev up|down|status|...`, `just o11y test`, `just o11y validate`.
+# The native runner builds each child environment from an allowlist, so the `.env` loaded here does not reach it.
+import 'justfiles/local.just'
+import 'justfiles/cloud.just'
+mod o11y 'justfiles/o11y.just'
+
 default:
     @just --list
 
@@ -9,13 +19,13 @@ setup:
     bun install --frozen-lockfile
     cargo fetch --locked
 
-dev:
+dev-compose:
     scripts/compose.sh -f infrastructure/compose/compose.yml --profile core up --build
 
-dev-email:
+dev-compose-email:
     scripts/compose.sh -f infrastructure/compose/compose.yml --profile core --profile email up --build
 
-dev-observe:
+dev-compose-observe:
     OTEL_EXPORTER_OTLP_ENDPOINT=http://otel-collector:4318 scripts/compose.sh -f infrastructure/compose/compose.yml --profile core --profile observability up --build
 
 down:
@@ -39,6 +49,15 @@ check:
 test:
     bun run test
     cargo test --workspace --locked
+    just test-lifecycle
+
+# Offline lifecycle suites (no AWS, no containers): native runner, cloud controller, observability, and the
+# cross-component freeze/teardown contract (forumkit-lifecycle/v1). Live-PostgreSQL native tests skip without initdb.
+test-lifecycle:
+    bun test tests/local-dev
+    bun test scripts/cloud
+    bun test scripts/o11y/test
+    bun test tests/lifecycle
 
 integration:
     scripts/compose.sh -f infrastructure/compose/compose.yml --profile core run --rm database-bootstrap

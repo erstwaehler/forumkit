@@ -1,0 +1,702 @@
+{
+  "uid": "forumkit-observability-health",
+  "title": "ForumKit Observability Health",
+  "tags": [
+    "forumkit",
+    "observability"
+  ],
+  "schemaVersion": 42,
+  "version": 1,
+  "editable": false,
+  "refresh": "30s",
+  "timezone": "browser",
+  "time": {
+    "from": "now-1h",
+    "to": "now"
+  },
+  "panels": [
+    {
+      "id": 1,
+      "title": "Targets up",
+      "type": "stat",
+      "gridPos": {
+        "x": 0,
+        "y": 0,
+        "w": 24,
+        "h": 5
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "forumkit-prometheus"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "forumkit-prometheus"
+          },
+          "expr": "up{job=~\"prometheus|otel-collector|loki|tempo|alertmanager|grafana\"}",
+          "legendFormat": "{{job}} · {{instance}}",
+          "instant": true,
+          "range": false
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none"
+        },
+        "overrides": []
+      },
+      "description": "1 means scrape succeeded. An absent series means the target has no recent scrape result.",
+      "options": {
+        "colorMode": "none",
+        "graphMode": "none"
+      }
+    },
+    {
+      "id": 2,
+      "title": "Collector accepted telemetry",
+      "type": "timeseries",
+      "gridPos": {
+        "x": 0,
+        "y": 5,
+        "w": 8,
+        "h": 7
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "forumkit-prometheus"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "forumkit-prometheus"
+          },
+          "expr": "sum by (instance) (rate(otelcol_receiver_accepted_spans{job=\"otel-collector\"}[5m]))",
+          "legendFormat": "Spans/s · {{instance}}",
+          "instant": false,
+          "range": true
+        },
+        {
+          "refId": "B",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "forumkit-prometheus"
+          },
+          "expr": "sum by (instance) (rate(otelcol_receiver_accepted_metric_points{job=\"otel-collector\"}[5m]))",
+          "legendFormat": "Points/s · {{instance}}",
+          "instant": false,
+          "range": true
+        },
+        {
+          "refId": "C",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "forumkit-prometheus"
+          },
+          "expr": "sum by (instance) (rate(otelcol_receiver_accepted_log_records{job=\"otel-collector\"}[5m]))",
+          "legendFormat": "Records/s · {{instance}}",
+          "instant": false,
+          "range": true
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops"
+        },
+        "overrides": []
+      },
+      "description": "A signal may have no series before its first observation."
+    },
+    {
+      "id": 3,
+      "title": "Collector refused telemetry",
+      "type": "timeseries",
+      "gridPos": {
+        "x": 8,
+        "y": 5,
+        "w": 8,
+        "h": 7
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "forumkit-prometheus"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "forumkit-prometheus"
+          },
+          "expr": "sum by (instance) (rate(otelcol_receiver_refused_spans{job=\"otel-collector\"}[5m]))",
+          "legendFormat": "Spans/s · {{instance}}",
+          "instant": false,
+          "range": true
+        },
+        {
+          "refId": "B",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "forumkit-prometheus"
+          },
+          "expr": "sum by (instance) (rate(otelcol_receiver_refused_metric_points{job=\"otel-collector\"}[5m]))",
+          "legendFormat": "Points/s · {{instance}}",
+          "instant": false,
+          "range": true
+        },
+        {
+          "refId": "C",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "forumkit-prometheus"
+          },
+          "expr": "sum by (instance) (rate(otelcol_receiver_refused_log_records{job=\"otel-collector\"}[5m]))",
+          "legendFormat": "Records/s · {{instance}}",
+          "instant": false,
+          "range": true
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops"
+        },
+        "overrides": []
+      },
+      "description": "A signal may have no series before its first observation."
+    },
+    {
+      "id": 4,
+      "title": "Collector peak queue utilization",
+      "type": "timeseries",
+      "gridPos": {
+        "x": 16,
+        "y": 5,
+        "w": 8,
+        "h": 7
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "forumkit-prometheus"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "forumkit-prometheus"
+          },
+          "expr": "max by (instance) (otelcol_exporter_queue_size{job=\"otel-collector\"} / (otelcol_exporter_queue_capacity{job=\"otel-collector\"} > 0))",
+          "legendFormat": "Largest queue ratio · {{instance}}",
+          "instant": false,
+          "range": true
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit"
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 5,
+      "title": "Prometheus storage",
+      "type": "timeseries",
+      "gridPos": {
+        "x": 0,
+        "y": 12,
+        "w": 8,
+        "h": 7
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "forumkit-prometheus"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "forumkit-prometheus"
+          },
+          "expr": "prometheus_tsdb_storage_blocks_bytes{job=\"prometheus\"}",
+          "legendFormat": "Blocks · {{instance}}",
+          "instant": false,
+          "range": true
+        },
+        {
+          "refId": "B",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "forumkit-prometheus"
+          },
+          "expr": "prometheus_tsdb_wal_storage_size_bytes{job=\"prometheus\"}",
+          "legendFormat": "WAL · {{instance}}",
+          "instant": false,
+          "range": true
+        },
+        {
+          "refId": "C",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "forumkit-prometheus"
+          },
+          "expr": "prometheus_tsdb_retention_limit_bytes{job=\"prometheus\"}",
+          "legendFormat": "Retention cap · {{instance}}",
+          "instant": false,
+          "range": true
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "bytes"
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 6,
+      "title": "Prometheus head series",
+      "type": "timeseries",
+      "gridPos": {
+        "x": 8,
+        "y": 12,
+        "w": 8,
+        "h": 7
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "forumkit-prometheus"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "forumkit-prometheus"
+          },
+          "expr": "prometheus_tsdb_head_series{job=\"prometheus\"}",
+          "legendFormat": "Series · {{instance}}",
+          "instant": false,
+          "range": true
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 7,
+      "title": "Prometheus sample ingest",
+      "type": "timeseries",
+      "gridPos": {
+        "x": 16,
+        "y": 12,
+        "w": 8,
+        "h": 7
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "forumkit-prometheus"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "forumkit-prometheus"
+          },
+          "expr": "sum by (instance) (rate(prometheus_tsdb_head_samples_appended_total{job=\"prometheus\"}[5m]))",
+          "legendFormat": "Samples/s · {{instance}}",
+          "instant": false,
+          "range": true
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops"
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 8,
+      "title": "Loki log ingest",
+      "type": "timeseries",
+      "gridPos": {
+        "x": 0,
+        "y": 19,
+        "w": 8,
+        "h": 7
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "forumkit-prometheus"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "forumkit-prometheus"
+          },
+          "expr": "sum by (instance) (rate(loki_distributor_lines_received_total{job=\"loki\"}[5m]))",
+          "legendFormat": "Lines received/s · {{instance}}",
+          "instant": false,
+          "range": true
+        },
+        {
+          "refId": "B",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "forumkit-prometheus"
+          },
+          "expr": "sum by (instance) (rate(loki_discarded_samples_total{job=\"loki\"}[5m]))",
+          "legendFormat": "Lines discarded/s · {{instance}}",
+          "instant": false,
+          "range": true
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops"
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 9,
+      "title": "Loki chunk flushes",
+      "type": "timeseries",
+      "gridPos": {
+        "x": 8,
+        "y": 19,
+        "w": 8,
+        "h": 7
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "forumkit-prometheus"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "forumkit-prometheus"
+          },
+          "expr": "sum by (instance) (rate(loki_ingester_chunks_flushed_total{job=\"loki\"}[5m]))",
+          "legendFormat": "Flushed/s · {{instance}}",
+          "instant": false,
+          "range": true
+        },
+        {
+          "refId": "B",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "forumkit-prometheus"
+          },
+          "expr": "sum by (instance) (rate(loki_ingester_chunks_flush_failures_total{job=\"loki\"}[5m]))",
+          "legendFormat": "Flush failures/s · {{instance}}",
+          "instant": false,
+          "range": true
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops"
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 10,
+      "title": "Loki WAL failures",
+      "type": "timeseries",
+      "gridPos": {
+        "x": 16,
+        "y": 19,
+        "w": 8,
+        "h": 7
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "forumkit-prometheus"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "forumkit-prometheus"
+          },
+          "expr": "sum by (instance) (rate(loki_ingester_wal_disk_full_failures_total{job=\"loki\"}[5m]))",
+          "legendFormat": "Disk full/s · {{instance}}",
+          "instant": false,
+          "range": true
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops"
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 11,
+      "title": "Tempo span ingest",
+      "type": "timeseries",
+      "gridPos": {
+        "x": 0,
+        "y": 26,
+        "w": 8,
+        "h": 7
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "forumkit-prometheus"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "forumkit-prometheus"
+          },
+          "expr": "sum by (instance) (rate(tempo_distributor_spans_received_total{job=\"tempo\"}[5m]))",
+          "legendFormat": "Received/s · {{instance}}",
+          "instant": false,
+          "range": true
+        },
+        {
+          "refId": "B",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "forumkit-prometheus"
+          },
+          "expr": "sum by (instance) (rate(tempo_receiver_refused_spans{job=\"tempo\"}[5m]))",
+          "legendFormat": "Refused/s · {{instance}}",
+          "instant": false,
+          "range": true
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops"
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 12,
+      "title": "Tempo local block flushes",
+      "type": "timeseries",
+      "gridPos": {
+        "x": 8,
+        "y": 26,
+        "w": 8,
+        "h": 7
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "forumkit-prometheus"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "forumkit-prometheus"
+          },
+          "expr": "sum by (instance) (rate(tempo_live_store_local_blocks_flushed_total{job=\"tempo\"}[5m]))",
+          "legendFormat": "Flushed/s · {{instance}}",
+          "instant": false,
+          "range": true
+        },
+        {
+          "refId": "B",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "forumkit-prometheus"
+          },
+          "expr": "sum by (instance) (rate(tempo_live_store_local_failed_flushes_total{job=\"tempo\"}[5m]))",
+          "legendFormat": "Flush failures/s · {{instance}}",
+          "instant": false,
+          "range": true
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops"
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 13,
+      "title": "Tempo storage errors",
+      "type": "timeseries",
+      "gridPos": {
+        "x": 16,
+        "y": 26,
+        "w": 8,
+        "h": 7
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "forumkit-prometheus"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "forumkit-prometheus"
+          },
+          "expr": "sum by (instance) (rate(tempo_live_store_failed_completions_total{job=\"tempo\"}[5m]))",
+          "legendFormat": "Completion errors/s · {{instance}}",
+          "instant": false,
+          "range": true
+        },
+        {
+          "refId": "B",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "forumkit-prometheus"
+          },
+          "expr": "sum by (instance) (rate(tempodb_compaction_errors_total{job=\"tempo\"}[5m]))",
+          "legendFormat": "Compaction errors/s · {{instance}}",
+          "instant": false,
+          "range": true
+        },
+        {
+          "refId": "C",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "forumkit-prometheus"
+          },
+          "expr": "sum by (instance) (rate(tempodb_retention_errors_total{job=\"tempo\"}[5m]))",
+          "legendFormat": "Retention errors/s · {{instance}}",
+          "instant": false,
+          "range": true
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops"
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 14,
+      "title": "Alertmanager notification failures",
+      "type": "timeseries",
+      "gridPos": {
+        "x": 0,
+        "y": 33,
+        "w": 8,
+        "h": 7
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "forumkit-prometheus"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "forumkit-prometheus"
+          },
+          "expr": "sum by (instance) (rate(alertmanager_notifications_failed_total{job=\"alertmanager\"}[5m]))",
+          "legendFormat": "Failures/s · {{instance}}",
+          "instant": false,
+          "range": true
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops"
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 15,
+      "title": "Alertmanager config reload",
+      "type": "timeseries",
+      "gridPos": {
+        "x": 8,
+        "y": 33,
+        "w": 8,
+        "h": 7
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "forumkit-prometheus"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "forumkit-prometheus"
+          },
+          "expr": "alertmanager_config_last_reload_successful{job=\"alertmanager\"}",
+          "legendFormat": "Last reload succeeded · {{instance}}",
+          "instant": false,
+          "range": true
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none"
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 16,
+      "title": "Grafana HTTP requests",
+      "type": "timeseries",
+      "gridPos": {
+        "x": 16,
+        "y": 33,
+        "w": 8,
+        "h": 7
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "forumkit-prometheus"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "forumkit-prometheus"
+          },
+          "expr": "sum by (instance) (rate(grafana_http_request_duration_seconds_count{job=\"grafana\"}[5m]))",
+          "legendFormat": "Requests/s · {{instance}}",
+          "instant": false,
+          "range": true
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "reqps"
+        },
+        "overrides": []
+      }
+    }
+  ]
+}

@@ -1,0 +1,20 @@
+# systemd unit for the observability host (installed by user-data.sh). Start is guarded by the desired mode.
+# There is deliberately NO ExecStop that stops containers: a plain `systemctl stop` would skip the drain and
+# the verified backup. Stopping is done only by `o11y down|backup|freeze` (scripts/o11y), which owns the order.
+[Unit]
+Description=ForumKit observability stack (Collector, Prometheus, Loki, Tempo, Grafana, Alertmanager)
+After=docker.service network-online.target var-lib-forumkit\x2do11y.mount
+Requires=docker.service var-lib-forumkit\x2do11y.mount
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+EnvironmentFile=/etc/forumkit-o11y/host.env
+WorkingDirectory=/opt/forumkit-o11y/infrastructure/observability/compose
+ExecStartPre=/opt/forumkit-o11y/infrastructure/observability/host/start-guard.sh
+ExecStart=/usr/bin/docker compose --env-file ../versions.env --env-file /etc/forumkit-o11y/host.env -f compose.yml -f compose.host.yml --profile full up -d --no-recreate
+TimeoutStartSec=300
+
+[Install]
+WantedBy=multi-user.target
