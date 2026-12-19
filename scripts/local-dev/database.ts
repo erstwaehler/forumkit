@@ -1,5 +1,6 @@
 import { join } from 'node:path';
-import { Effect } from 'effect';
+import { Cause, Effect, Exit } from 'effect';
+import { Client } from 'pg';
 import {
   appHost,
   baseEnvironment,
@@ -11,7 +12,7 @@ import {
   roleName,
   secret,
 } from './model';
-import { command, execute, redactText } from './runtime';
+import { command, redactText } from './runtime';
 import { scramVerifier } from './scram';
 
 const SERVICES = ['core', 'identity'] as const;
@@ -97,42 +98,79 @@ export const adminSql = (c: Credentials, input: string) =>
     timeout: 30_000,
   });
 
-export const isAuthenticationRejection = (diagnostic: string) => /\b28P01\b/.test(diagnostic);
-// Connects as a generated role to the application listener. `password` undefined sends none.
-const probe = (
+export type AuthenticationProbe =
+  | { accepted: true; currentUser: string }
+  | { accepted: false; code?: string; message: string };
+
+const databaseError = (error: unknown) => {
+  if (error instanceof Error) {
+    const code = (error as Error & { code?: unknown }).code;
+    return { ...(typeof code === 'string' ? { code } : {}), message: error.message };
+  }
+  return { message: 'Unknown PostgreSQL connection failure' };
+};
+
+// Uses the PostgreSQL protocol directly so startup failures retain their SQLSTATE. An explicit
+// password callback prevents ambient PGPASSWORD from being consulted; an empty callback result
+// exercises a password-required exchange without reusing any process environment credential.
+export const probeAuthentication = (
   c: Credentials,
   host: string,
   role: string,
   database: string,
   password: string | undefined,
+): Effect.Effect<AuthenticationProbe, never> =>
+  Effect.gen(function* () {
+    const client = new Client({
+      host,
+      port: Number(localPort(c.admin.port)),
+      user: role,
+      database,
+      password: async () => password ?? '',
+      ssl: false,
+      connectionTimeoutMillis: 5_000,
+      application_name: 'forumkit-local-dev-auth-check',
+    });
+    const result = yield* Effect.exit(
+      Effect.acquireUseRelease(
+        Effect.succeed(client),
+        (connected) =>
+          Effect.tryPromise({
+            try: async () => {
+              await connected.connect();
+              const { rows } = await connected.query<{ current_user: string }>(
+                'SELECT current_user',
+              );
+              return rows[0]?.current_user ?? '';
+            },
+            catch: (error) => error,
+          }),
+        (connected) => Effect.promise(() => connected.end()),
+      ),
+    );
+    if (Exit.isSuccess(result)) return { accepted: true, currentUser: result.value };
+    if (Cause.hasInterruptsOnly(result.cause)) return yield* Effect.interrupt;
+    const error = Cause.squash(result.cause);
+    return { accepted: false, ...databaseError(error) };
+  });
+
+// Server-side SQLSTATE 28P01 proves a supplied wrong password was rejected. With no supplied
+// password, PostgreSQL's SCRAM challenge is proven by the driver's specific empty-password error;
+// transport failures, timeouts, ACL errors and other startup failures remain inconclusive.
+export const isAuthenticationRejection = (
+  result: AuthenticationProbe,
+  password: string | undefined,
 ) =>
-  execute(
-    [
-      'psql',
-      '-X',
-      '-w',
-      '-At',
-      '-v',
-      'ON_ERROR_STOP=1',
-      '-v',
-      'VERBOSITY=verbose',
-      '-c',
-      'SELECT current_user',
-    ],
-    {
-      env: {
-        ...baseEnvironment(),
-        ...pinned,
-        PGHOST: host,
-        PGPORT: localPort(c.admin.port),
-        PGUSER: role,
-        PGDATABASE: database,
-        ...(password === undefined ? {} : { PGPASSWORD: password }),
-      },
-      quiet: true,
-      timeout: 30_000,
-    },
-  );
+  !result.accepted &&
+  (password === undefined
+    ? result.message ===
+      'SASL: SCRAM-SERVER-FIRST-MESSAGE: client password must be a non-empty string'
+    : result.code === '28P01');
+
+export const ensureCleanupOnFailure = <A, E, R>(
+  operation: Effect.Effect<A, E, R>,
+  cleanup: Effect.Effect<void, never>,
+) => operation.pipe(Effect.onExit((exit) => (Exit.isSuccess(exit) ? Effect.void : cleanup)));
 
 /**
  * Proves the application listener enforces the generated credentials for every worktree role:
@@ -147,8 +185,14 @@ export const verifyAuthentication = (c: Credentials, hosts: string[] = [c.app.ho
         for (const kind of KINDS) {
           const role = roleName(c, service, kind);
           const database = databaseName(c, service);
-          const accepted = yield* probe(c, host, role, database, c.passwords[`${service}_${kind}`]);
-          if (accepted.code !== 0 || accepted.stdout.trim() !== role)
+          const accepted = yield* probeAuthentication(
+            c,
+            host,
+            role,
+            database,
+            c.passwords[`${service}_${kind}`],
+          );
+          if (!accepted.accepted || accepted.currentUser !== role)
             return yield* Effect.fail(
               new Error(
                 `Generated ${service} ${kind} role could not connect to the application listener ${host}:${c.admin.port}. Check the managed cluster's listener and SCRAM rules.`,
@@ -158,14 +202,14 @@ export const verifyAuthentication = (c: Credentials, hosts: string[] = [c.app.ho
             ['wrong', secret()],
             ['missing', undefined],
           ] as const) {
-            const refused = yield* probe(c, host, role, database, password);
-            if (refused.code === 0)
+            const refused = yield* probeAuthentication(c, host, role, database, password);
+            if (refused.accepted)
               return yield* Effect.fail(
                 new Error(
                   `PostgreSQL accepted a ${label} password for a generated ${service} ${kind} role on ${host}:${c.admin.port}. Password authentication is not enforced on this listener.`,
                 ),
               );
-            if (!isAuthenticationRejection(refused.stderr))
+            if (!isAuthenticationRejection(refused, password))
               return yield* Effect.fail(
                 new Error(
                   `Could not verify password enforcement for a generated ${service} ${kind} role on ${host}: the ${label}-password probe failed for another reason.`,
@@ -199,7 +243,18 @@ FROM pg_roles WHERE rolname = ANY(ARRAY[${generatedRoles(c)
 \\gexec`,
   );
 
-const checkManagedHost = (c: Credentials) =>
+type ManagedClusterSettings = {
+  dataDirectory: string;
+  configFile: string;
+  hbaFile: string;
+  socketDirectories: string;
+  port: string;
+  listenAddresses: string;
+  passwordEncryption: string;
+  superuser: boolean;
+};
+
+const readManagedClusterSettings = (c: Credentials) =>
   Effect.gen(function* () {
     if (c.admin.database !== 'postgres')
       return yield* Effect.fail(
@@ -225,36 +280,78 @@ const checkManagedHost = (c: Credentials) =>
       ],
       { env: adminEnvironment(c), quiet: true, redact: secrets(c) },
     );
-    let settings: {
-      dataDirectory: string;
-      configFile: string;
-      hbaFile: string;
-      socketDirectories: string;
-      port: string;
-      listenAddresses: string;
-      passwordEncryption: string;
-      superuser: boolean;
-    };
+    let settings: ManagedClusterSettings;
     try {
       settings = JSON.parse(settingsText);
     } catch {
       return yield* Effect.fail(new Error('Could not inspect the local PostgreSQL cluster safely'));
     }
-    const data = join(forumkitStateRoot(), 'postgres', 'data');
-    const state = join(forumkitStateRoot(), 'postgres');
-    if (
-      settings.dataDirectory !== data ||
-      settings.configFile !== join(data, 'postgresql.conf') ||
-      settings.hbaFile !== join(data, 'pg_hba.conf') ||
-      settings.socketDirectories !== join(state, 'socket') ||
-      settings.port !== localPort(c.admin.port) ||
-      settings.passwordEncryption !== 'scram-sha-256' ||
-      !settings.superuser
-    )
+    return settings;
+  });
+
+const expectedManagedClusterIdentity = (c: Credentials) => {
+  const data = join(forumkitStateRoot(), 'postgres', 'data');
+  const state = join(forumkitStateRoot(), 'postgres');
+  return {
+    dataDirectory: data,
+    configFile: join(data, 'postgresql.conf'),
+    hbaFile: join(data, 'pg_hba.conf'),
+    socketDirectories: join(state, 'socket'),
+    port: localPort(c.admin.port),
+  };
+};
+
+const isManagedClusterIdentity = (c: Credentials, settings: ManagedClusterSettings) => {
+  const expected = expectedManagedClusterIdentity(c);
+  return (
+    settings.dataDirectory === expected.dataDirectory &&
+    settings.configFile === expected.configFile &&
+    settings.hbaFile === expected.hbaFile &&
+    settings.socketDirectories === expected.socketDirectories &&
+    settings.port === expected.port &&
+    settings.superuser
+  );
+};
+
+const managedClusterIdentityError =
+  'The admin connection is not the runner-managed PostgreSQL cluster. Existing clusters are not modified; use scripts/local-dev/host-postgres.sh.';
+
+// This narrow identity check is safe for cleanup even when startup policy (for example HBA
+// authentication) needs repair. Do not fold listener or HBA policy into this check.
+export const verifyManagedClusterIdentity = (c: Credentials) =>
+  Effect.gen(function* () {
+    const settings = yield* readManagedClusterSettings(c);
+    if (!isManagedClusterIdentity(c, settings))
+      return yield* Effect.fail(new Error(managedClusterIdentityError));
+  });
+
+// Recheck identity in the same psql session immediately before a destructive statement. This
+// closes the gap between a preliminary check and the database DROP if the port is rebound.
+export const managedClusterGuardSql = (c: Credentials) => {
+  const expected = expectedManagedClusterIdentity(c);
+  const literal = (value: string) => `'${value.replaceAll("'", "''")}'`;
+  const identityError = managedClusterIdentityError.replaceAll("'", "''");
+  return `DO $forumkit_managed_cluster_guard$ BEGIN
+  IF current_database() <> 'postgres'
+    OR current_setting('data_directory') <> ${literal(expected.dataDirectory)}
+    OR current_setting('config_file') <> ${literal(expected.configFile)}
+    OR current_setting('hba_file') <> ${literal(expected.hbaFile)}
+    OR current_setting('unix_socket_directories') <> ${literal(expected.socketDirectories)}
+    OR current_setting('port') <> ${literal(expected.port)}
+    OR NOT COALESCE((SELECT rolsuper FROM pg_roles WHERE rolname=current_user), false)
+  THEN RAISE EXCEPTION '${identityError}';
+  END IF;
+END $forumkit_managed_cluster_guard$;`;
+};
+
+const checkManagedHost = (c: Credentials) =>
+  Effect.gen(function* () {
+    const settings = yield* readManagedClusterSettings(c);
+    if (!isManagedClusterIdentity(c, settings))
+      return yield* Effect.fail(new Error(managedClusterIdentityError));
+    if (settings.passwordEncryption !== 'scram-sha-256')
       return yield* Effect.fail(
-        new Error(
-          'The admin connection is not the runner-managed PostgreSQL cluster. Existing clusters are not modified; use scripts/local-dev/host-postgres.sh.',
-        ),
+        new Error('The managed PostgreSQL cluster must use SCRAM-SHA-256 password encryption'),
       );
     const configured = settings.listenAddresses.split(',').map((address) => address.trim());
     if (
@@ -295,12 +392,12 @@ const requireScramPolicy = (c: Credentials, hosts: string[]) =>
           'ipv4', EXISTS (
             SELECT 1 FROM pg_hba_file_rules
             WHERE type='host' AND database @> ARRAY['all'] AND user_name @> ARRAY['all']
-              AND address='127.0.0.1'::inet AND auth_method='scram-sha-256'
+              AND address='127.0.0.1' AND auth_method='scram-sha-256'
           ),
           'ipv6', EXISTS (
             SELECT 1 FROM pg_hba_file_rules
             WHERE type='host' AND database @> ARRAY['all'] AND user_name @> ARRAY['all']
-              AND address='::1'::inet AND auth_method='scram-sha-256'
+              AND address='::1' AND auth_method='scram-sha-256'
           )
         )`,
       ],
@@ -480,7 +577,8 @@ END $$;`,
     yield* adminSql(c, bootstrapSql(c, 'core'));
     yield* adminSql(c, bootstrapSql(c, 'identity'));
     yield* assertManagedDatabaseScope(c);
-    yield* adminSql(
+    let contained: boolean | undefined;
+    const activationAndVerification = adminSql(
       c,
       `BEGIN;
 ${generatedRoles(c)
@@ -488,21 +586,35 @@ ${generatedRoles(c)
   .join('\n')}
 COMMIT;`,
     );
-    yield* verifyAuthentication(c, hosts).pipe(
-      Effect.catch((error) =>
-        Effect.gen(function* () {
-          const contained = yield* disableGeneratedRoles(c).pipe(
-            Effect.match({ onSuccess: () => true, onFailure: () => false }),
+    const disableThisWorktree = Effect.exit(disableWorktreeRoles(c)).pipe(
+      Effect.flatMap((exit) => {
+        if (Exit.isSuccess(exit))
+          return Effect.sync(() => {
+            contained = true;
+          });
+        return Effect.sync(() => {
+          contained = false;
+          console.error(
+            'Could not disable this worktree’s generated PostgreSQL roles after setup failed or was interrupted; they may still accept logins. Stop active database sessions and disable these roles manually.',
           );
-          const containment = contained
-            ? ' All generated roles were set to NOLOGIN.'
-            : ' The runner could not disable existing generated roles; they may still accept logins. Disable them manually and stop active database sessions.';
-          return yield* Effect.fail(
-            new Error(
-              `${redactText(error.message, secrets(c))}${containment} Existing database sessions may remain connected; stop them.`,
-            ),
-          );
-        }),
-      ),
+        });
+      }),
+    );
+    const checked = ensureCleanupOnFailure(
+      activationAndVerification.pipe(Effect.flatMap(() => verifyAuthentication(c, hosts))),
+      disableThisWorktree,
+    );
+    yield* checked.pipe(
+      Effect.catch((error) => {
+        const containment =
+          contained === true
+            ? ' This worktree’s generated roles were set to NOLOGIN.'
+            : ' The runner could not confirm containment; stop active database sessions and disable this worktree’s generated roles manually.';
+        return Effect.fail(
+          new Error(
+            `${redactText(error.message, secrets(c))}${containment} Existing database sessions may remain connected; stop them.`,
+          ),
+        );
+      }),
     );
   });

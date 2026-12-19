@@ -5,7 +5,7 @@ import { stat } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { Effect } from 'effect';
 import { closeCoreServiceClients, getCoreServiceInfo } from '../../packages/sdk/src/core.server';
-import { isAuthenticationRejection } from '../../scripts/local-dev/database';
+import { isAuthenticationRejection, probeAuthentication } from '../../scripts/local-dev/database';
 import {
   baseEnvironment,
   type Credentials,
@@ -16,7 +16,7 @@ import {
   secret,
   stateDirectory,
 } from '../../scripts/local-dev/model';
-import { command, execute, json, task } from '../../scripts/local-dev/runtime';
+import { command, json, task } from '../../scripts/local-dev/runtime';
 
 const roots = Bun.argv.slice(2).map((root) => resolve(root));
 if (roots.length !== 2 || roots[0] === roots[1])
@@ -104,46 +104,33 @@ await Effect.runPromise(
             for (const target of configurations) {
               for (const targetService of ['core', 'identity'] as const) {
                 const allowed = owner.id === target.id && service === targetService;
-                const result = yield* command(
-                  ['psql', '-X', '-At', '-v', 'ON_ERROR_STOP=1', '-c', 'SELECT 1'],
-                  { env: { ...env, PGDATABASE: databaseName(target, targetService) }, quiet: true },
-                ).pipe(
-                  Effect.match({ onSuccess: (value) => value === '1', onFailure: () => false }),
+                const result = yield* probeAuthentication(
+                  owner,
+                  owner.app.host,
+                  roleName(owner, service, kind),
+                  databaseName(target, targetService),
+                  owner.passwords[`${service}_${kind}`],
                 );
-                assert.equal(result, allowed, 'database connection isolation');
-                if (!allowed) denials++;
+                assert.equal(result.accepted, allowed, 'database connection isolation');
+                if (!allowed) {
+                  assert.equal(result.accepted ? undefined : result.code, '42501');
+                  denials++;
+                }
               }
             }
             // Wrong and missing passwords must be rejected by the server for every role.
             for (const password of [secret(), undefined]) {
-              const { PGPASSWORD: _ignored, ...withoutPassword } = env;
-              const refused = yield* execute(
-                [
-                  'psql',
-                  '-X',
-                  '-w',
-                  '-At',
-                  '-v',
-                  'ON_ERROR_STOP=1',
-                  '-v',
-                  'VERBOSITY=verbose',
-                  '-c',
-                  'SELECT 1',
-                ],
-                {
-                  env: {
-                    ...withoutPassword,
-                    PGPASSFILE: '/nonexistent/forumkit-no-pgpass',
-                    ...(password === undefined ? {} : { PGPASSWORD: password }),
-                    PGDATABASE: databaseName(owner, service),
-                  },
-                  quiet: true,
-                },
+              const refused = yield* probeAuthentication(
+                owner,
+                owner.app.host,
+                roleName(owner, service, kind),
+                databaseName(owner, service),
+                password,
               );
-              assert.notEqual(refused.code, 0, 'wrong or missing password must be rejected');
+              assert.equal(refused.accepted, false, 'wrong or missing password must be rejected');
               assert.ok(
-                isAuthenticationRejection(refused.stderr),
-                'the server must reject the password, not refuse or lose the connection',
+                isAuthenticationRejection(refused, password),
+                'the server must reject the password; transport failures are inconclusive',
               );
               wrongPasswordDenials++;
             }
@@ -161,34 +148,20 @@ await Effect.runPromise(
       for (const owner of configurations) {
         for (const service of ['core', 'identity'] as const)
           for (const kind of ['app', 'migrator'] as const) {
-            const env = {
-              ...baseEnvironment(),
-              PGHOST: owner.app.host,
-              PGPORT: owner.admin.port,
-              PGUSER: roleName(owner, service, kind),
-              PGPASSWORD: owner.passwords[`${service}_${kind}`],
-              PGPASSFILE: '/nonexistent/forumkit-no-pgpass',
-              PGSERVICEFILE: '/nonexistent/forumkit-no-pg-service',
-              PGCONNECT_TIMEOUT: '3',
-            };
             for (const database of ['postgres', 'template1']) {
-              const denied = yield* execute(
-                [
-                  'psql',
-                  '-X',
-                  '-w',
-                  '-At',
-                  '-v',
-                  'ON_ERROR_STOP=1',
-                  '-v',
-                  'VERBOSITY=verbose',
-                  '-c',
-                  'SELECT 1',
-                ],
-                { env: { ...env, PGDATABASE: database }, quiet: true },
+              const denied = yield* probeAuthentication(
+                owner,
+                owner.app.host,
+                roleName(owner, service, kind),
+                database,
+                owner.passwords[`${service}_${kind}`],
               );
-              assert.notEqual(denied.code, 0, `generated role must not connect to ${database}`);
-              assert.match(denied.stderr, /\b42501\b/, `server must deny CONNECT to ${database}`);
+              assert.equal(
+                denied.accepted,
+                false,
+                `generated role must not connect to ${database}`,
+              );
+              assert.equal(denied.accepted ? undefined : denied.code, '42501');
             }
           }
       }

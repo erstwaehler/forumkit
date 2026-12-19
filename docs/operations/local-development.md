@@ -354,7 +354,7 @@ server were used. Nothing was pushed, merged or deployed.
 Automated, from the repository root (PostgreSQL, Mailpit and cargo-watch on `PATH`):
 
 ```sh
-bun test --timeout 30000 tests/local-dev   # 50 tests, 9 files; live PostgreSQL tests skip without initdb/pg_ctl/psql
+bun test --timeout 30000 tests/local-dev   # 56 tests, 10 files; live PostgreSQL tests skip without initdb/pg_ctl/psql
 just check
 just test
 cargo audit && bun audit --audit-level=high
@@ -364,7 +364,7 @@ cargo audit && bun audit --audit-level=high
 | --- | --- |
 | Credential exposure | A real Vite dev server returns a synthetic credential canary under the previous configuration (positive control, HTTP 200) and never under the current one, across 40+ `/@fs`, raw, encoded, traversal and symlink routes (`vite-access.test.ts`). |
 | Host validation | Comma lists, remote and ambiguous hosts, quotes, spaces, traversal and over-long socket paths are rejected; `127.0.0.1`, `::1` and one absolute socket path are accepted (`isolation.test.ts`). |
-| Password enforcement and logging | Live throwaway-cluster tests cover SCRAM provisioning, wrong/missing passwords, trust HBA refusal, every loopback listener, managed-cluster identity, generated-role containment, unmanaged databases, active sessions, and secret-free server statement logs (`postgres.test.ts`). These 8 tests skip when `initdb`, `pg_ctl` or `psql` is unavailable. |
+| Password enforcement and logging | Live throwaway-cluster tests cover SCRAM provisioning, wrong/missing passwords, trust HBA refusal, every loopback listener, managed-cluster identity, generated-role containment, unmanaged databases, active sessions, and secret-free server statement logs (`postgres.test.ts`). Probes speak the PostgreSQL protocol directly and require the server's SQLSTATE (`28P01` for a wrong password, `42501` for a denied database) or the SCRAM challenge for a missing password; connection refusals and timeouts are inconclusive, never a pass (`database-probe.test.ts`). `clean` re-checks the managed cluster identity inside the same session as its `DROP` statements and refuses when the port reaches another cluster. These 9 tests skip when `initdb`, `pg_ctl` or `psql` is unavailable, and CI does not run them yet. |
 | Setup and state | XDG symlink resolution, host-helper path parity, NUL-delimited worktree parsing, cache symlink boundaries, atomic private writes, incomplete setup ordering, retryable legacy cleanup and credential migration/rejection (`state.test.ts`). |
 | Process lifecycle | A SIGTERM-ignoring child and its group are killed and reaped before the timeout returns, timeout races and interruption leave nothing running, and a normal exit does not touch a worker it started (`runtime.test.ts`). |
 | Startup recovery | A metadata write failure stops exactly the verified session and keeps the original error, including when cleanup itself fails (`startup.test.ts`). |
@@ -389,8 +389,8 @@ bun tests/local-dev/startup-failure.ts                             # no running 
 - Lifecycle: `setup` twice, a Vite HMR update, a cargo-watch rebuild with Core
   restart, SIGKILL of the owned Prex worker, stale status, `down`, restart; the peer
   stack stayed up throughout.
-- Startup failure: `instance.json` is replaced by a directory while `prex start`
-  runs, so the controller's own write fails after the session exists. The controller
+- Startup failure: `instance.json` is replaced by a directory as soon as the
+  invocation records `starting`, before `prex start` returns, so the controller's own write fails after the session exists. The controller
   reports the original error, stops that session, and no session or process remains.
   The peer's session is untouched.
 - Setup: a failed setup leaves the marker incomplete and `dev` refuses; correcting
@@ -402,9 +402,12 @@ bun tests/local-dev/startup-failure.ts                             # no running 
 - Mail: two Mailpit inboxes, each message reached only its own inbox, and a
   recipient outside `forumkit.invalid` was rejected.
 
-Not run: a full Compose image build and `just integration`. The Compose definition
-still renders (`compose config`) and is unchanged. The Mailer image and the
-dependency bump are covered by the Rust build and tests here, and by CI after a
-push. Playwright browser smoke and gitleaks were not run locally; CI runs them.
+Also run: `just integration` against an isolated Compose project with random
+synthetic credentials (bootstrap, PostgreSQL boundaries, Core and Identity
+migrations, native gRPC, cross-service denials), removed afterwards; Gitleaks
+v8.30.1 with redaction over this branch's commits and changed files (no findings);
+`cargo audit` and `bun audit` (no findings).
+
+Not run: a full Compose image build of the service images; CI builds them.
 The queue and object helpers remain standalone adapters, Solver remains
 unimplemented, OIDC remains unconfigured, and observability remains optional.

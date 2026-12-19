@@ -4,7 +4,15 @@ import { afterAll, expect, test } from 'bun:test';
 import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { Effect } from 'effect';
-import { bootstrap, verifyAuthentication } from '../../scripts/local-dev/database';
+import {
+  adminSql,
+  bootstrap,
+  isAuthenticationRejection,
+  managedClusterGuardSql,
+  probeAuthentication,
+  verifyAuthentication,
+  verifyManagedClusterIdentity,
+} from '../../scripts/local-dev/database';
 import {
   type Credentials,
   databaseName,
@@ -12,7 +20,6 @@ import {
   roleName,
   secret,
 } from '../../scripts/local-dev/model';
-import { execute } from '../../scripts/local-dev/runtime';
 
 const available = Boolean(Bun.which('initdb') && Bun.which('pg_ctl') && Bun.which('psql'));
 const user = Bun.env['USER'] ?? 'postgres';
@@ -132,18 +139,7 @@ const login = (
   database = databaseName(c, service),
 ) =>
   Effect.runPromise(
-    execute(['psql', '-X', '-w', '-At', '-v', 'VERBOSITY=verbose', '-c', 'SELECT current_user'], {
-      env: {
-        PATH: Bun.env['PATH'] ?? '',
-        PGHOST: c.app.host,
-        PGPORT: c.admin.port,
-        PGUSER: roleName(c, service, kind),
-        PGDATABASE: database,
-        PGPASSFILE: '/nonexistent/forumkit-no-pgpass',
-        ...(password === undefined ? {} : { PGPASSWORD: password }),
-      },
-      quiet: true,
-    }),
+    probeAuthentication(c, c.app.host, roleName(c, service, kind), database, password),
   );
 
 test.skipIf(!available)(
@@ -173,17 +169,21 @@ test.skipIf(!available)(
       for (const kind of ['app', 'migrator'] as const) {
         const role = roleName(c, service, kind);
         const ok = await login(c, service, kind, c.passwords[`${service}_${kind}`]);
-        expect(ok.stdout.trim()).toBe(role);
-        expect((await login(c, service, kind, secret())).code).not.toBe(0);
-        expect((await login(c, service, kind)).code).not.toBe(0);
+        expect(ok).toEqual({ accepted: true, currentUser: role });
+        const wrong = await login(c, service, kind, secret());
+        expect(wrong.accepted).toBe(false);
+        expect(isAuthenticationRejection(wrong, secret())).toBe(true);
+        const missing = await login(c, service, kind);
+        expect(missing.accepted).toBe(false);
+        expect(isAuthenticationRejection(missing, undefined)).toBe(true);
         for (const database of [
           'postgres',
           'template1',
           databaseName(c, service === 'core' ? 'identity' : 'core'),
         ]) {
           const denied = await login(c, service, kind, c.passwords[`${service}_${kind}`], database);
-          expect(denied.code).not.toBe(0);
-          expect(denied.stderr).toMatch(/\b42501\b/);
+          if (denied.accepted) throw new Error(`Unexpected connection to ${database}`);
+          expect(denied.code).toBe('42501');
         }
         expect(
           cluster
@@ -199,7 +199,8 @@ test.skipIf(!available)(
     const log = await readFile(cluster.log, 'utf8');
     const has = (text: string) => log.includes(text);
     expect(has('CREATE DATABASE')).toBe(true);
-    expect(has('ALTER ROLE')).toBe(false);
+    expect(log).toMatch(/ALTER ROLE fk_[a-f0-9]{24}_core_app LOGIN/);
+    expect(log).not.toMatch(/ALTER ROLE[^\n]*\bPASSWORD\b/i);
     expect(has('SCRAM-SHA-256$')).toBe(false);
     expect(has('PASSWORD')).toBe(false);
     expect(Object.values(c.passwords).some(has)).toBe(false);
@@ -208,8 +209,11 @@ test.skipIf(!available)(
     // Rotation: the old password stops working and the new one works.
     const rotated: Credentials = { ...c, passwords: { ...c.passwords, core_app: secret() } };
     await Effect.runPromise(bootstrap(rotated));
-    expect((await login(c, 'core', 'app', c.passwords.core_app)).code).not.toBe(0);
-    expect((await login(rotated, 'core', 'app', rotated.passwords.core_app)).code).toBe(0);
+    const oldPassword = await login(c, 'core', 'app', c.passwords.core_app);
+    expect(oldPassword.accepted).toBe(false);
+    expect(isAuthenticationRejection(oldPassword, c.passwords.core_app)).toBe(true);
+    const newPassword = await login(rotated, 'core', 'app', rotated.passwords.core_app);
+    expect(newPassword.accepted).toBe(true);
   },
   120_000,
 );
@@ -257,8 +261,10 @@ test.skipIf(!available || !ipv6Available)(
     const c: Credentials = { ...cluster.credentials, app: { host: '::1' } };
     await Effect.runPromise(bootstrap(c));
     const ok = await login(c, 'identity', 'app', c.passwords.identity_app);
-    expect(ok.stdout.trim()).toBe(roleName(c, 'identity', 'app'));
-    expect((await login(c, 'identity', 'app', secret())).code).not.toBe(0);
+    expect(ok).toEqual({ accepted: true, currentUser: roleName(c, 'identity', 'app') });
+    const wrong = await login(c, 'identity', 'app', secret());
+    expect(wrong.accepted).toBe(false);
+    expect(isAuthenticationRejection(wrong, 'wrong-password')).toBe(true);
   },
   120_000,
 );
@@ -274,11 +280,10 @@ test.skipIf(!available || !ipv6Available)(
     await Effect.runPromise(bootstrap(c));
     const hbaPath = join(cluster.data, 'pg_hba.conf');
     const original = await readFile(hbaPath, 'utf8');
-    expect(original).toContain('host all all ::1/128 scram-sha-256');
-    await writeFile(
-      hbaPath,
-      original.replace('host all all ::1/128 scram-sha-256', 'host all all ::1/128 trust'),
-    );
+    const ipv6Rule =
+      /^([ \t]*host[ \t]+all[ \t]+all[ \t]+::1\/128[ \t]+)scram-sha-256([ \t]*(?:#.*)?)$/gm;
+    expect([...original.matchAll(ipv6Rule)]).toHaveLength(1);
+    await writeFile(hbaPath, original.replace(ipv6Rule, '$1trust$2'));
     run(['pg_ctl', '-D', cluster.data, 'reload']);
     const failure = await attempt(bootstrap(c));
     expect(failure.message).toMatch(/Could not prove SCRAM authentication/);
@@ -366,7 +371,7 @@ test.skipIf(!available)(
   async () => {
     const cluster = await createCluster({ hostAuth: 'scram-sha-256', listen: '127.0.0.1,0.0.0.0' });
     expect((await attempt(bootstrap(cluster.credentials))).message).toContain(
-      'loopback or Unix sockets',
+      'must listen only on loopback addresses',
     );
     const hostile: Credentials = {
       ...cluster.credentials,
@@ -379,6 +384,37 @@ test.skipIf(!available)(
     expect(cluster.admin(`SELECT count(*) FROM pg_roles WHERE rolname LIKE 'fk_%'`).trim()).toBe(
       '0',
     );
+  },
+  120_000,
+);
+
+test.skipIf(!available)(
+  'cleanup refuses to drop anything when the admin port reaches a cluster other than the managed one',
+  async () => {
+    const managed = await createCluster({ hostAuth: 'scram-sha-256', listen: '127.0.0.1' });
+    const c = managed.credentials;
+    await Effect.runPromise(bootstrap(c));
+    const stateHome = join(managed.data, '../../..');
+    const drop = () =>
+      `${managedClusterGuardSql(c)}\nDROP DATABASE IF EXISTS ${databaseName(c, 'core')} WITH (FORCE);`;
+    const exists = () =>
+      managed
+        .admin(`SELECT count(*) FROM pg_database WHERE datname='${databaseName(c, 'core')}'`)
+        .trim();
+
+    // A second cluster moves the expected managed identity elsewhere, as if the port were rebound.
+    await createCluster({ hostAuth: 'scram-sha-256', listen: '127.0.0.1' });
+    expect((await attempt(verifyManagedClusterIdentity(c))).message).toMatch(
+      /not the runner-managed PostgreSQL cluster/,
+    );
+    await expect(Effect.runPromise(adminSql(c, drop()))).rejects.toThrow();
+    expect(exists()).toBe('1');
+
+    // Against the matching managed identity, the same guarded statement proceeds.
+    Bun.env['XDG_STATE_HOME'] = stateHome;
+    await Effect.runPromise(verifyManagedClusterIdentity(c));
+    await Effect.runPromise(adminSql(c, drop()));
+    expect(exists()).toBe('0');
   },
   120_000,
 );

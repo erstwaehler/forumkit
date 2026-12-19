@@ -47,23 +47,26 @@ const child = run('dev', 'solver');
 const metadata = metadataFile(target);
 let injected = false;
 let started = false;
-// The window opens after the Rust build, so wait until the controller exits or the limit passes.
+// Inject as soon as this invocation records `starting`, before `prex start` returns. Nothing reads
+// instance.json during startup, so the controller's next write is the post-session `running`
+// write, which must fail. Checking for the Prex session first raced that write.
 const deadline = Date.now() + 30 * 60_000;
 while (!injected && child.exitCode === null && Date.now() < deadline) {
   const meta = await Effect.runPromise(json<{ phase: string; token: string }>(metadata)).catch(
     () => undefined,
   );
   if (meta?.phase === 'starting' && meta.token !== previous?.token) {
-    const current = await prexSessions();
-    started = current.some((session) => session.name.startsWith(`forumkit-${id}-`));
-    if (started) {
-      await rm(metadata, { force: true });
-      await mkdir(metadata);
-      injected = true;
-      break;
-    }
+    await rm(metadata, { force: true });
+    await mkdir(metadata);
+    injected = true;
+    break;
   }
-  await Bun.sleep(10);
+  await Bun.sleep(5);
+}
+// The failure must happen after a real session exists, so observe it before the controller stops it.
+while (injected && !started && child.exitCode === null && Date.now() < deadline) {
+  started = (await prexSessions()).some((session) => session.name.startsWith(`forumkit-${id}-`));
+  if (!started) await Bun.sleep(5);
 }
 assert.ok(injected, 'startup metadata window was not observed');
 assert.ok(started, 'the current invocation must start a real Prex session before injection');

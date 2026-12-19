@@ -3,7 +3,7 @@ import { mkdir, mkdtemp, realpath, rm, symlink } from 'node:fs/promises';
 import { join } from 'node:path';
 import { Effect } from 'effect';
 import { LocalJobQueue, localObjects } from '../../scripts/local-dev/adapters';
-import { bootstrapSql } from '../../scripts/local-dev/database';
+import { bootstrapSql, managedClusterGuardSql } from '../../scripts/local-dev/database';
 import {
   appHost,
   baseEnvironment,
@@ -116,6 +116,38 @@ test('database bootstrap grants only service-specific runtime rights', () => {
   expect(sql).not.toContain('SUPERUSER CREATEDB');
   c.passwords.core_app = "'; SELECT pg_sleep(99);";
   expect(() => bootstrapSql(c, 'core')).toThrow();
+});
+test('cleanup guard pins destructive SQL to the runner cluster without requiring startup policy', () => {
+  const c: Credentials = {
+    version: 2,
+    root: temporary,
+    id: instanceId(temporary),
+    admin: { host: '127.0.0.1', port: '55432', user: 'local', database: 'postgres' },
+    app: { host: '127.0.0.1' },
+    authSecret: secret(),
+    passwords: {
+      core_app: secret(),
+      core_migrator: secret(),
+      identity_app: secret(),
+      identity_migrator: secret(),
+    },
+  };
+  const previous = Bun.env['XDG_STATE_HOME'];
+  Bun.env['XDG_STATE_HOME'] = temporary;
+  try {
+    const guard = managedClusterGuardSql(c);
+    expect(guard).toContain(
+      `current_setting('data_directory') <> '${join(temporary, 'forumkit/postgres/data')}'`,
+    );
+    expect(guard).toContain(`current_setting('port') <> '55432'`);
+    expect(guard).toContain('rolsuper');
+    expect(guard).not.toContain('pg_hba_file_rules');
+    expect(guard).not.toContain('listen_addresses');
+    expect(guard).not.toContain('password_encryption');
+  } finally {
+    if (previous === undefined) delete Bun.env['XDG_STATE_HOME'];
+    else Bun.env['XDG_STATE_HOME'] = previous;
+  }
 });
 test('session ownership requires exact canonical root, scoped name and loopback endpoints', () => {
   const id = instanceId(temporary);

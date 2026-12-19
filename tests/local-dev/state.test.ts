@@ -106,6 +106,24 @@ test('host helper and runner reject the same resolved socket path before initdb'
   expect(await Bun.file(join(target, 'forumkit/postgres/data')).exists()).toBe(false);
 });
 
+test('host helper preserves a trailing newline while validating the resolved state path', async () => {
+  const target = join(scratch, `case-${case_}/state\n`);
+  await mkdir(target, { recursive: true });
+  Bun.env['XDG_STATE_HOME'] = target;
+  const helper = Bun.spawnSync(
+    [join(import.meta.dir, '../../scripts/local-dev/host-postgres.sh'), 'init'],
+    {
+      cwd: join(import.meta.dir, '../..'),
+      env: { ...Bun.env, XDG_STATE_HOME: target },
+      stdout: 'pipe',
+      stderr: 'pipe',
+    },
+  );
+  expect(helper.exitCode).toBe(2);
+  expect(helper.stderr.toString()).toContain('Unsupported PostgreSQL socket path');
+  expect(await Bun.file(join(target, 'forumkit/postgres/data')).exists()).toBe(false);
+});
+
 test('state lives under XDG state, never in the worktree, and per-worktree keys differ', async () => {
   const other = join(scratch, `case-${case_}/other`);
   await mkdir(other);

@@ -1,7 +1,14 @@
 import { readdir, readFile, realpath, rm, stat } from 'node:fs/promises';
 import { isAbsolute, join } from 'node:path';
 import { Effect, Exit } from 'effect';
-import { adminSql, bootstrap, verifyManagedDatabase, verifyManagedPostgres } from './database';
+import {
+  adminSql,
+  bootstrap,
+  managedClusterGuardSql,
+  verifyManagedClusterIdentity,
+  verifyManagedDatabase,
+  verifyManagedPostgres,
+} from './database';
 import { waitHttp } from './graph';
 import {
   appHost,
@@ -503,11 +510,12 @@ const clean = (confirmation: string | undefined) =>
         new Error(`Destructive cleanup requires: scripts/local-dev/run clean delete-${id}`),
       );
     const c = yield* load(self);
+    yield* verifyManagedClusterIdentity(c);
     yield* down(self);
     for (const service of ['core', 'identity'] as const) {
       yield* adminSql(
         c,
-        `DROP DATABASE IF EXISTS ${databaseName(c, service)} WITH (FORCE);\nDROP ROLE IF EXISTS ${roleName(c, service, 'app')};\nDROP ROLE IF EXISTS ${roleName(c, service, 'migrator')};`,
+        `${managedClusterGuardSql(c)}\nDROP DATABASE IF EXISTS ${databaseName(c, service)} WITH (FORCE);\nDROP ROLE IF EXISTS ${roleName(c, service, 'app')};\nDROP ROLE IF EXISTS ${roleName(c, service, 'migrator')};`,
       );
     }
     yield* task(() => rm(self.state, { recursive: true, force: true }));
