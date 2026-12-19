@@ -1,6 +1,29 @@
 # Monitoring architecture and recovery proposal
 
-Status: Proposed. The local Compose files in `infrastructure/compose/observability/` remain optional and unchanged. This document describes the FK-003 production design; no production host, bucket, backup, or restore has been created or tested.
+Status: **Implemented for local use and validated locally; production remains Proposed.** FK-003C added runnable configuration, lifecycle tooling and tests
+(`infrastructure/observability/`, `scripts/o11y/`, `justfiles/o11y.just`). No production host, bucket, backup or restore exists, no AWS resource was created
+or accessed, and nothing here is production-ready until approved real infrastructure passes a restore drill. The existing Compose files in
+`infrastructure/compose/observability/` remain optional and unchanged.
+
+Where to look:
+
+| Document | Purpose |
+| --- | --- |
+| [LOCAL.md](LOCAL.md) | prerequisites, memory/disk settings, commands for the optional local stack |
+| [RUNBOOK.md](RUNBOOK.md) | operator procedures and alert anchors |
+| [CONTRACT.md](CONTRACT.md) | the single agreed lock/fencing/controller contract with the OpenTofu/cloud lifecycle (FK-003A), the local runner (FK-003B), exit codes |
+| [COST-AND-RETENTION.md](COST-AND-RETENTION.md) | retention, limits, cost drivers, charges while frozen |
+| [ALERT-ROUTING.md](ALERT-ROUTING.md) | notification routing (nothing is sent by default) |
+| [LAMBDA-TELEMETRY.md](LAMBDA-TELEMETRY.md) | proposal: private, authenticated telemetry from Lambda workers (nothing built) |
+| [INSTRUMENTATION.md](INSTRUMENTATION.md) | minimum service instrumentation for a dev canary; measured vs pending signals |
+| [HANDOVER.md](HANDOVER.md) | results, measured evidence, gaps and risks |
+| [../observability/METRICS.md](../observability/METRICS.md) | verified metrics, instrumentation gaps |
+
+Implementation differences from the proposal below, found while verifying against the pinned images: (1) the Collector's `prometheusremotewrite` exporter has no
+persistent queue, so metrics reach Prometheus through its native OTLP receiver to keep the file-backed queue the backup guarantee relies on; (2) Tempo
+cancels an in-flight block completion on SIGTERM (data stays in the WAL), so the drain also waits for Tempo's completion queue to empty and records any
+cancellations in the manifest instead of aborting; (3) Loki reads only the first `-config.file`, so its S3/filesystem selection uses one file with
+environment expansion.
 
 ## Production topology
 

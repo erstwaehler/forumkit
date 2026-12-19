@@ -1,0 +1,34 @@
+# Planning templates only. Keep outside config/prometheus/rules.
+# Each vector(0) > 0 expression is an inert placeholder for a reviewed metric,
+# threshold and evaluation window. CloudWatch signals may use native alarms.
+# Syntax check: sed -n 's/^#| //p' pending/rules.template.yml > /tmp/pending-rules.yml
+#| groups:
+#|   - name: forumkit-pending
+#|     rules:
+# STATUS: pending instrumentation - metric name unverified
+#|       - alert: ForumKitEcsAsgCapacityShortfall
+#|         expr: vector(0) > 0
+# STATUS: pending instrumentation - metric name unverified
+#|       - alert: ForumKitDatabasePoolSaturated
+#|         expr: vector(0) > 0
+# STATUS: pending instrumentation - metric name unverified
+#|       - alert: ForumKitAuroraUnhealthy
+#|         expr: vector(0) > 0
+# STATUS: pending instrumentation - metric name unverified
+#|       - alert: ForumKitSqsBacklogOrDeadLetters
+#|         expr: vector(0) > 0
+# STATUS: pending instrumentation - metric name unverified
+#|       - alert: ForumKitSolverJobsSlow
+#|         expr: vector(0) > 0
+# STATUS: pending instrumentation - metric name unverified
+#|       - alert: ForumKitSesDeliveryDegraded
+#|         expr: vector(0) > 0
+# STATUS: pending instrumentation - metric name unverified
+#|       - alert: ForumKitCheckInUnhealthy
+#|         expr: vector(0) > 0
+# STATUS: pending instrumentation - metric name unverified
+#|       - alert: ForumKitCostOrCapacityThresholdExceeded
+#|         expr: vector(0) > 0
+# STATUS: pending instrumentation - metric name unverified
+#|       - alert: ForumKitRpcErrorRateHigh
+#|         expr: vector(0) > 0

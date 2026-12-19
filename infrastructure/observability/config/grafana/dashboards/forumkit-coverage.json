@@ -1,0 +1,127 @@
+{
+  "uid": "forumkit-coverage",
+  "title": "ForumKit Telemetry Coverage",
+  "tags": [
+    "forumkit",
+    "coverage"
+  ],
+  "schemaVersion": 42,
+  "version": 1,
+  "editable": false,
+  "refresh": "30s",
+  "timezone": "browser",
+  "time": {
+    "from": "now-1h",
+    "to": "now"
+  },
+  "panels": [
+    {
+      "id": 1,
+      "title": "Current forumkit_* series",
+      "type": "stat",
+      "gridPos": {
+        "x": 0,
+        "y": 0,
+        "w": 12,
+        "h": 5
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "forumkit-prometheus"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "forumkit-prometheus"
+          },
+          "expr": "count({__name__=~\"forumkit_.+\"}) or vector(0)",
+          "legendFormat": "Series",
+          "instant": true,
+          "range": false
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "description": "Positive means at least one series exists at the current query time.",
+      "options": {
+        "colorMode": "none",
+        "graphMode": "none"
+      }
+    },
+    {
+      "id": 2,
+      "title": "Current Core RPC histogram series",
+      "type": "stat",
+      "gridPos": {
+        "x": 12,
+        "y": 0,
+        "w": 12,
+        "h": 5
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "forumkit-prometheus"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "forumkit-prometheus"
+          },
+          "expr": "count({__name__=~\"forumkit_rpc_request_duration_seconds_(bucket|sum|count)\"}) or vector(0)",
+          "legendFormat": "Series",
+          "instant": true,
+          "range": false
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "description": "A zero means no histogram samples are visible now. The histogram needs a handled RPC to emit samples.",
+      "options": {
+        "colorMode": "none",
+        "graphMode": "none"
+      }
+    },
+    {
+      "id": 3,
+      "title": "Infrastructure signals pending",
+      "type": "text",
+      "gridPos": {
+        "x": 0,
+        "y": 5,
+        "w": 12,
+        "h": 12
+      },
+      "options": {
+        "mode": "markdown",
+        "content": "**Not yet monitored**\n\n- **ECS and Auto Scaling capacity** — ECS runtime and Auto Scaling group metrics collection\n- **Aurora connections and replica lag** — Aurora deployment and alarm configuration\n- **SQS age, depth and dead-letter queue** — Solver queue and dead-letter queue deployment and alarm configuration\n- **Cost and host capacity** — Billing metric opt-in, infrastructure sizing and alarm thresholds"
+      }
+    },
+    {
+      "id": 4,
+      "title": "Application signals pending",
+      "type": "text",
+      "gridPos": {
+        "x": 12,
+        "y": 5,
+        "w": 12,
+        "h": 12
+      },
+      "options": {
+        "mode": "markdown",
+        "content": "**Not yet monitored**\n\n- **Database pool saturation** — Pool acquisition and saturation instrumentation\n- **Solver job duration** — Job execution lifecycle and duration instrumentation\n- **SES delivery** — Approved SES transport and event publishing\n- **Check-in health** — Check-in workflow and aggregate outcome instrumentation\n- **gRPC status and error rate** — Bounded status instrumentation and error-rate thresholds"
+      }
+    }
+  ]
+}

@@ -1,0 +1,77 @@
+# Application rules. The only application metric that exists today is the Core histogram
+# forumkit_rpc_request_duration_seconds{service,method} (services/core/src/lib.rs:14). It reaches
+# Prometheus through the Collector as _bucket/_sum/_count (see METRICS.md, "OTLP naming check").
+# There is NO status/error label, so no error-rate rule exists here; see pending/rules.template.yml.
+#
+# Gating: every alert below is silent when no forumkit_rpc_* series has ever been reported.
+# - Latency/no-traffic rules need existing series (an empty selector yields no result).
+# - ForumKitRpcMetricsMissing/NoTraffic additionally require the series to have existed within the
+#   last 7 days (last_over_time / increase over 7d), so a fresh or never-instrumented stack is quiet.
+#   After 7 days without any sample the alert resolves on its own; the coverage dashboard keeps
+#   showing the absence.
+groups:
+  - name: forumkit-application
+    rules:
+      # --- recording rules (level:metric:operations) ---
+      - record: service_method:forumkit_rpc_request_duration_seconds_count:rate5m
+        expr: sum by (service, method) (rate(forumkit_rpc_request_duration_seconds_count[5m]))
+
+      - record: service_method:forumkit_rpc_request_duration_seconds:p50_5m
+        expr: histogram_quantile(0.50, sum by (service, method, le) (rate(forumkit_rpc_request_duration_seconds_bucket[5m])))
+
+      - record: service_method:forumkit_rpc_request_duration_seconds:p95_5m
+        expr: histogram_quantile(0.95, sum by (service, method, le) (rate(forumkit_rpc_request_duration_seconds_bucket[5m])))
+
+      - record: service_method:forumkit_rpc_request_duration_seconds:p99_5m
+        expr: histogram_quantile(0.99, sum by (service, method, le) (rate(forumkit_rpc_request_duration_seconds_bucket[5m])))
+
+      - record: service:forumkit_rpc_request_duration_seconds:p95_5m
+        expr: histogram_quantile(0.95, sum by (service, le) (rate(forumkit_rpc_request_duration_seconds_bucket[5m])))
+
+      # --- alerts ---
+      - alert: ForumKitRpcLatencyP95High
+        # 0.5 s is a starting default (no SLO is defined yet). Requires at least 0.05 req/s
+        # (about 15 requests per 5 minutes) so a single slow request cannot page anyone.
+        expr: |
+          service_method:forumkit_rpc_request_duration_seconds:p95_5m > 0.5
+          and
+          service_method:forumkit_rpc_request_duration_seconds_count:rate5m > 0.05
+        for: 10m
+        labels:
+          severity: ticket
+          component: application
+        annotations:
+          summary: "p95 RPC latency above 500 ms for {{ $labels.service }}/{{ $labels.method }}"
+          description: "The 5-minute p95 of forumkit_rpc_request_duration_seconds has stayed above 0.5 s for 10 minutes while traffic is above 0.05 req/s."
+          runbook: infrastructure/monitoring/RUNBOOK.md#application-latency
+
+      - alert: ForumKitRpcMetricsMissing
+        # Fires only for a service that reported within the last 7 days but has no current sample
+        # (instant lookback is 5 minutes). Never fires if nothing ever reported.
+        expr: |
+          count by (service) (last_over_time(forumkit_rpc_request_duration_seconds_count[7d]))
+          unless on (service)
+          count by (service) (forumkit_rpc_request_duration_seconds_count)
+        for: 10m
+        labels:
+          severity: info
+          component: application
+        annotations:
+          summary: "RPC metrics for {{ $labels.service }} are missing"
+          description: "forumkit_rpc_request_duration_seconds series for this service were seen in the last 7 days but have no current samples. The service may be down, the Collector scrape target list may be empty, or the export path is broken."
+          runbook: infrastructure/monitoring/RUNBOOK.md#telemetry-gap
+
+      - alert: ForumKitRpcNoTraffic
+        # Series exist but the request counter has not moved for 2 hours, after traffic in the last 7 days.
+        expr: |
+          sum by (service) (increase(forumkit_rpc_request_duration_seconds_count[2h])) == 0
+          and
+          sum by (service) (increase(forumkit_rpc_request_duration_seconds_count[7d])) > 0
+        for: 30m
+        labels:
+          severity: info
+          component: application
+        annotations:
+          summary: "No RPC requests for {{ $labels.service }} in 2 hours"
+          description: "The service handled requests within the last 7 days but none in the last 2 hours. This can be normal outside event hours."
+          runbook: infrastructure/monitoring/RUNBOOK.md#telemetry-gap
