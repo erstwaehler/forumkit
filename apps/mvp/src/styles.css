@@ -1,0 +1,153 @@
+@import "tailwindcss";
+
+/* Tokens extend the existing ForumKit web palette (apps/web/src/styles.css). */
+:root {
+  color-scheme: light;
+  --fk-paper: #f9fcfa;
+  --fk-surface: #ffffff;
+  --fk-ink: #19343a;
+  --fk-muted: #4d6466;
+  --fk-rule: #cddbd6;
+  --fk-rule-strong: #9fb5ae;
+  --fk-forest: #17684f;
+  --fk-forest-dark: #10513f;
+  --fk-forest-wash: #e8f4ec;
+  --fk-alert: #8b4e17;
+  --fk-alert-wash: #fff3e1;
+  --fk-danger: #a3261f;
+  --fk-danger-wash: #fdecea;
+  --fk-info: #23527c;
+  --fk-info-wash: #e9f1f9;
+  --fk-focus: #d59a2c;
+  --fk-font: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --fk-mono: ui-monospace, "SF Mono", "Cascadia Mono", "Roboto Mono", monospace;
+  font-family: var(--fk-font);
+  background: var(--fk-paper);
+  color: var(--fk-ink);
+  font-synthesis: none;
+  text-rendering: optimizeLegibility;
+  -webkit-font-smoothing: antialiased;
+}
+
+@theme inline {
+  --color-paper: var(--fk-paper);
+  --color-surface: var(--fk-surface);
+  --color-ink: var(--fk-ink);
+  --color-muted: var(--fk-muted);
+  --color-rule: var(--fk-rule);
+  --color-rule-strong: var(--fk-rule-strong);
+  --color-forest: var(--fk-forest);
+  --color-forest-dark: var(--fk-forest-dark);
+  --color-forest-wash: var(--fk-forest-wash);
+  --color-alert: var(--fk-alert);
+  --color-alert-wash: var(--fk-alert-wash);
+  --color-danger: var(--fk-danger);
+  --color-danger-wash: var(--fk-danger-wash);
+  --color-info: var(--fk-info);
+  --color-info-wash: var(--fk-info-wash);
+  --font-sans: var(--fk-font);
+  --font-mono: var(--fk-mono);
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  min-width: 320px;
+  min-height: 100vh;
+  margin: 0;
+  background: var(--fk-paper);
+}
+
+:focus-visible {
+  outline: 3px solid var(--fk-focus);
+  outline-offset: 2px;
+}
+
+.skip-link {
+  position: absolute;
+  left: 0.5rem;
+  top: -3rem;
+  z-index: 50;
+  padding: 0.5rem 0.75rem;
+  background: var(--fk-ink);
+  color: white;
+  border-radius: 0.35rem;
+}
+.skip-link:focus {
+  top: 0.5rem;
+}
+
+.fk-input {
+  width: 100%;
+  min-height: 2.75rem;
+  padding: 0.55rem 0.7rem;
+  border: 1px solid var(--fk-rule-strong);
+  border-radius: 0.35rem;
+  background: var(--fk-surface);
+  color: var(--fk-ink);
+  font: inherit;
+}
+.fk-input[aria-invalid="true"] {
+  border-color: var(--fk-danger);
+}
+.fk-input:disabled {
+  background: var(--fk-paper);
+  color: var(--fk-muted);
+}
+
+.fk-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.875rem;
+}
+.fk-table th {
+  text-align: left;
+  font-weight: 600;
+  color: var(--fk-muted);
+  border-bottom: 1px solid var(--fk-rule-strong);
+  padding: 0.5rem 0.6rem;
+  white-space: nowrap;
+}
+.fk-table td {
+  border-bottom: 1px solid var(--fk-rule);
+  padding: 0.5rem 0.6rem;
+  vertical-align: top;
+}
+.fk-table .num {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.bar {
+  height: 0.5rem;
+  border-radius: 999px;
+  background: var(--fk-rule);
+  overflow: hidden;
+}
+.bar > span {
+  display: block;
+  height: 100%;
+  background: var(--fk-forest);
+}
+.bar--over > span {
+  background: var(--fk-alert);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    scroll-behavior: auto !important;
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}
+
+/* Keep visually hidden (absolute) labels inside horizontally scrolling tables. */
+.overflow-x-auto,
+.fk-table th {
+  position: relative;
+}

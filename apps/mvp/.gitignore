@@ -1,0 +1,6 @@
+# Local-only state: PostgreSQL cluster, generated credentials, logs.
+.local/
+src/routeTree.gen.ts
+dist/
+test-results/
+playwright-report/
