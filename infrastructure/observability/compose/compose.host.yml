@@ -1,0 +1,70 @@
+# Production/staging EC2 host overlay (apply on top of compose.yml). FK-003C: assets only, never applied here.
+#   docker compose --env-file versions.env --env-file /etc/forumkit-o11y/host.env \
+#     -f compose.yml -f compose.host.yml --profile full up -d
+# Differences from the local stack: images by immutable digest, Collector requires TLS+bearer auth on the host's
+# private address, Loki/Tempo use encrypted versioned S3 through the instance role, data lives on the encrypted
+# EBS volume, and only the Collector is reachable from the application subnets. Everything else binds loopback
+# (reach Grafana through SSM port forwarding).
+services:
+  otel-collector:
+    image: ${OTELCOL_IMAGE}@${OTELCOL_DIGEST}
+    ports: !override
+      - "${O11Y_COLLECTOR_BIND:?private IPv4 of the observability host}:4317:4317"
+      - "${O11Y_COLLECTOR_BIND}:4318:4318"
+      - "127.0.0.1:13133:13133"
+    # Secrets are mounted as DIRECTORIES, never as single files: a single-file bind mount pins the old inode, so a
+    # token replaced by atomic rename (how secret agents rotate) would never be seen (measured by
+    # scripts/o11y/rotation-check.sh). `!override` also drops the local profile's single-file token mount.
+    volumes: !override
+      - ${O11Y_CONFIG_DIR:-../config}/collector:/etc/otelcol:ro,z
+      - ${O11Y_DATA_DIR}/data/collector:/var/lib/otelcol/queue:Z
+      - ${O11Y_DATA_DIR}/targets:/etc/otelcol/targets:ro,z
+      - ${O11Y_SECRETS_DIR}/ingest:/run/secrets/ingest:ro,z
+      - ${O11Y_SECRETS_DIR}/tls:/run/secrets/tls:ro,z
+    command:
+      - --config=/etc/otelcol/common.yaml
+      - --config=/etc/otelcol/host.yaml
+    mem_limit: ${O11Y_MEM_COLLECTOR:-768m}
+
+  prometheus:
+    image: ${PROMETHEUS_IMAGE}@${PROMETHEUS_DIGEST}
+    ports: !override
+      - "127.0.0.1:9090:9090"
+    mem_limit: ${O11Y_MEM_PROMETHEUS:-2g}
+
+  loki:
+    image: ${LOKI_IMAGE}@${LOKI_DIGEST}
+    ports: !override
+      - "127.0.0.1:3100:3100"
+    environment:
+      LOKI_OBJECT_STORE: s3
+      LOKI_S3_BUCKET: ${LOKI_S3_BUCKET:?Loki bucket name from the SSM interface}
+      LOKI_S3_KMS_KEY_ARN: ${LOKI_S3_KMS_KEY_ARN:?KMS key ARN from the SSM interface}
+      LOKI_INDEX_PREFIX: ${LOKI_INDEX_PREFIX:-index_}
+      AWS_REGION: eu-central-1
+    mem_limit: ${O11Y_MEM_LOKI:-1g}
+
+  tempo:
+    image: ${TEMPO_IMAGE}@${TEMPO_DIGEST}
+    ports: !override
+      - "127.0.0.1:3200:3200"
+    environment:
+      TEMPO_BACKEND: s3
+      TEMPO_S3_BUCKET: ${TEMPO_S3_BUCKET:?Tempo bucket name from the SSM interface}
+      TEMPO_S3_PREFIX: ${TEMPO_S3_PREFIX:-tempo}
+      TEMPO_S3_KMS_KEY_ARN: ${TEMPO_S3_KMS_KEY_ARN:?KMS key ARN from the SSM interface}
+      AWS_REGION: eu-central-1
+    mem_limit: ${O11Y_MEM_TEMPO:-1536m}
+
+  alertmanager:
+    image: ${ALERTMANAGER_IMAGE}@${ALERTMANAGER_DIGEST}
+    ports: !override
+      - "127.0.0.1:9093:9093"
+
+  grafana:
+    image: ${GRAFANA_IMAGE}@${GRAFANA_DIGEST}
+    ports: !override
+      - "127.0.0.1:3000:3000"
+    environment:
+      GF_SERVER_ROOT_URL: http://127.0.0.1:3000
+      GF_SECURITY_COOKIE_SECURE: "false" # reached over an SSM port forward on loopback, never directly

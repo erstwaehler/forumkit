@@ -1,0 +1,9 @@
+# Rootless Podman overlay (selected automatically by scripts/o11y): keep the host UID inside the container so
+# bind-mounted data directories stay readable by the host user for backup/restore. Docker needs no overlay.
+services:
+  otel-collector: {userns_mode: keep-id}
+  prometheus: {userns_mode: keep-id}
+  loki: {userns_mode: keep-id}
+  tempo: {userns_mode: keep-id}
+  alertmanager: {userns_mode: keep-id}
+  grafana: {userns_mode: keep-id}

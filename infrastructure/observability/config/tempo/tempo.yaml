@@ -1,0 +1,56 @@
+# Tempo 3.x monolithic (-target=all, no Kafka). Run with -config.expand-env=true.
+# TEMPO_BACKEND selects `local` (dev stand-in for S3, default) or `s3` (production).
+stream_over_http_enabled: true
+usage_report:
+  reporting_enabled: false
+server:
+  http_listen_port: 3200
+  grpc_listen_port: 9095
+  log_level: info
+  log_format: json
+distributor:
+  receivers:
+    otlp:
+      protocols:
+        # Internal hop from the Collector only; never published outside the private network.
+        grpc:
+          endpoint: 0.0.0.0:4317
+          max_recv_msg_size_mib: 4
+  max_attribute_bytes: 1024
+live_store:
+  # Backup/freeze/down drain bound = max_trace_live + flush_check_period after the Collector stops.
+  max_trace_idle: 5s
+  max_trace_live: 30s
+  flush_check_period: 5s
+  flush_op_timeout: 5m
+  wal:
+    path: /var/tempo/live-store/traces
+  shutdown_marker_dir: /var/tempo/live-store/shutdown-marker
+storage:
+  trace:
+    backend: ${TEMPO_BACKEND:-local}
+    wal:
+      path: /var/tempo/wal
+    local:
+      path: /objects/tempo/blocks
+    s3:
+      bucket: ${TEMPO_S3_BUCKET:-unused-local}
+      prefix: ${TEMPO_S3_PREFIX:-tempo}
+      endpoint: ${TEMPO_S3_ENDPOINT:-s3.eu-central-1.amazonaws.com}
+      region: ${AWS_REGION:-eu-central-1}
+      insecure: false
+      sse:
+        type: SSE-KMS
+        kms_key_id: ${TEMPO_S3_KMS_KEY_ARN:-unused-local}
+overrides:
+  defaults:
+    ingestion:
+      rate_limit_bytes: 5000000
+      burst_size_bytes: 10000000
+      max_traces_per_user: 20000
+    global:
+      max_bytes_per_trace: 1000000
+backend_worker:
+  compaction:
+    # Active trace retention: 14 days (S3 versions stay until released by the locked retention controller).
+    block_retention: 336h

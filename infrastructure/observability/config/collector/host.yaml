@@ -1,0 +1,39 @@
+# Production/staging host ingestion boundary: TLS 1.3 plus bearer-token authentication.
+# Certificates, private key and token are mounted from the host secret directory (never baked into an
+# image or archived). Add host-mtls.overlay.yaml to require client certificates as well.
+extensions:
+  bearertokenauth/ingest:
+    scheme: Bearer
+    # A directory mount (compose.host.yml) so rotation by atomic rename is seen without a restart.
+    filename: /run/secrets/ingest/token
+
+receivers:
+  otlp:
+    protocols:
+      grpc:
+        endpoint: 0.0.0.0:4317
+        max_recv_msg_size_mib: 4
+        auth:
+          authenticator: bearertokenauth/ingest
+        tls:
+          cert_file: /run/secrets/tls/server.crt
+          key_file: /run/secrets/tls/server.key
+          min_version: "1.3"
+          # Without this the certificate is read once at start and never again (measured). One minute bounds how
+          # long a rotated certificate takes to be served; it also re-reads client_ca_file in the mTLS overlay.
+          reload_interval: 1m
+      http:
+        endpoint: 0.0.0.0:4318
+        max_request_body_size: 4194304
+        auth:
+          authenticator: bearertokenauth/ingest
+        tls:
+          cert_file: /run/secrets/tls/server.crt
+          key_file: /run/secrets/tls/server.key
+          min_version: "1.3"
+          # Without this the certificate is read once at start and never again (measured). One minute bounds how
+          # long a rotated certificate takes to be served; it also re-reads client_ca_file in the mTLS overlay.
+          reload_interval: 1m
+
+service:
+  extensions: [health_check, file_storage/queue, bearertokenauth/ingest]

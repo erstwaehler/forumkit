@@ -1,0 +1,10 @@
+# Optional overlay: also require a client certificate signed by the private ingestion CA.
+receivers:
+  otlp:
+    protocols:
+      grpc:
+        tls:
+          client_ca_file: /run/secrets/tls/client-ca.crt
+      http:
+        tls:
+          client_ca_file: /run/secrets/tls/client-ca.crt

@@ -1,0 +1,607 @@
+# promtool unit tests for config/prometheus/rules/stack-health.yml. Synthetic series only.
+# Run: promtool test rules tests/rules/stack-health.test.yml  (rule_files are relative to this file)
+rule_files:
+  - ../../config/prometheus/rules/stack-health.yml
+
+evaluation_interval: 30s
+
+tests:
+  # ---------------------------------------------------------------- targets
+  - name: target-down fires per job and severity, healthy targets stay quiet
+    interval: 1m
+    input_series:
+      - series: 'up{job="prometheus", instance="localhost:9090"}'
+        values: "0x20"
+      - series: 'up{job="otel-collector", instance="otel-collector:8888"}'
+        values: "1x20"
+      - series: 'up{job="alertmanager", instance="alertmanager:9093"}'
+        values: "1x20"
+      - series: 'up{job="loki", instance="loki:3100"}'
+        values: "0x20"
+      - series: 'up{job="tempo", instance="tempo:3200"}'
+        values: "1x20"
+      - series: 'up{job="grafana", instance="grafana:3000"}'
+        values: "0x20"
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: ForumKitTargetDown
+        exp_alerts:
+          - exp_labels:
+              severity: page
+              component: observability
+              job: prometheus
+              instance: localhost:9090
+            exp_annotations:
+              summary: "Observability target prometheus is down"
+              description: "Prometheus cannot scrape prometheus (localhost:9090) for 2 minutes. Metrics, alert delivery or telemetry intake may be impaired."
+              runbook: infrastructure/monitoring/RUNBOOK.md#stack-target-down
+      - eval_time: 10m
+        alertname: ForumKitBackendTargetDown
+        exp_alerts:
+          - exp_labels:
+              severity: ticket
+              component: observability
+              job: loki
+              instance: loki:3100
+            exp_annotations:
+              summary: "Telemetry backend loki is down"
+              description: "Prometheus cannot scrape loki (loki:3100) for 5 minutes. The Collector buffers in its persistent queue (2000 batches per exporter) until it fills."
+              runbook: infrastructure/monitoring/RUNBOOK.md#stack-target-down
+      - eval_time: 10m
+        alertname: ForumKitGrafanaDown
+        exp_alerts:
+          - exp_labels:
+              severity: ticket
+              component: grafana
+              job: grafana
+              instance: grafana:3000
+            exp_annotations:
+              summary: "Grafana is down"
+              description: "Prometheus cannot scrape Grafana for 5 minutes. Dashboards are unavailable; telemetry collection is unaffected."
+              runbook: infrastructure/monitoring/RUNBOOK.md#stack-target-down
+      # Not yet past the for: duration.
+      - eval_time: 1m
+        alertname: ForumKitTargetDown
+        exp_alerts: []
+
+  - name: target-down does not fire when all targets are up
+    interval: 1m
+    input_series:
+      - series: 'up{job="prometheus", instance="localhost:9090"}'
+        values: "1x20"
+      - series: 'up{job="grafana", instance="grafana:3000"}'
+        values: "1x20"
+    alert_rule_test:
+      - {eval_time: 15m, alertname: ForumKitTargetDown, exp_alerts: []}
+      - {eval_time: 15m, alertname: ForumKitGrafanaDown, exp_alerts: []}
+
+  # -------------------------------------------------------------- collector
+  - name: collector refused telemetry and export failures
+    interval: 1m
+    input_series:
+      - series: 'otelcol_receiver_refused_spans{job="otel-collector", receiver="otlp", transport="grpc"}'
+        values: "0+10x30"
+      # Same labelset as the spans series above: guards against the "same labelset" evaluation error.
+      - series: 'otelcol_receiver_refused_log_records{job="otel-collector", receiver="otlp", transport="grpc"}'
+        values: "5+0x30"
+      - series: 'otelcol_receiver_refused_metric_points{job="otel-collector", receiver="otlp", transport="grpc"}'
+        values: "0+0x30"
+      - series: 'otelcol_exporter_send_failed_spans{job="otel-collector", exporter="otlp_http/prometheus", data_type="metrics"}'
+        values: "0+0x30"
+      - series: 'otelcol_exporter_send_failed_metric_points{job="otel-collector", exporter="otlp_http/prometheus", data_type="metrics"}'
+        values: "0+3x30"
+      - series: 'otelcol_exporter_send_failed_spans{job="otel-collector", exporter="otlp_grpc/tempo", data_type="traces"}'
+        values: "2+0x30"
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: ForumKitCollectorRefusingTelemetry
+        exp_alerts:
+          - exp_labels:
+              severity: ticket
+              component: collector
+              receiver: otlp
+            exp_annotations:
+              summary: "Collector receiver otlp is refusing telemetry"
+              description: "The Collector refused incoming telemetry on receiver otlp for 5 minutes. Typical causes are the memory limiter (384 MiB) or a full pipeline; refused data is retried by senders only if they support it."
+              runbook: infrastructure/monitoring/RUNBOOK.md#collector-queue
+      - eval_time: 15m
+        alertname: ForumKitCollectorExportFailing
+        exp_alerts:
+          - exp_labels:
+              severity: ticket
+              component: collector
+              exporter: otlp_http/prometheus
+            exp_annotations:
+              summary: "Collector exporter otlp_http/prometheus is failing to send"
+              description: "Exports through otlp_http/prometheus have been failing for 5 minutes. Batches are retried for up to 120 seconds, then dropped unless the sending queue holds them."
+              runbook: infrastructure/monitoring/RUNBOOK.md#collector-queue
+
+  - name: collector dropping telemetry on enqueue failure
+    interval: 1m
+    input_series:
+      - series: 'otelcol_exporter_enqueue_failed_spans{job="otel-collector", exporter="otlp_grpc/tempo"}'
+        values: "0+0x5 7+0x25"
+      - series: 'otelcol_exporter_enqueue_failed_log_records{job="otel-collector", exporter="otlp_http/loki"}'
+        values: "0+0x30"
+    alert_rule_test:
+      - eval_time: 8m
+        alertname: ForumKitCollectorDroppingTelemetry
+        exp_alerts:
+          - exp_labels:
+              severity: page
+              component: collector
+              exporter: otlp_grpc/tempo
+            exp_annotations:
+              summary: "Collector exporter otlp_grpc/tempo is dropping telemetry"
+              description: "The sending queue of otlp_grpc/tempo rejected data in the last 10 minutes (queue full). Telemetry is being lost."
+              runbook: infrastructure/monitoring/RUNBOOK.md#collector-queue
+      # The 10m window no longer contains the step.
+      - {eval_time: 25m, alertname: ForumKitCollectorDroppingTelemetry, exp_alerts: []}
+
+  - name: collector queue thresholds
+    interval: 1m
+    input_series:
+      - series: 'otelcol_exporter_queue_capacity{job="otel-collector", exporter="otlp_grpc/tempo", data_type="traces"}'
+        values: "2000x40"
+      - series: 'otelcol_exporter_queue_size{job="otel-collector", exporter="otlp_grpc/tempo", data_type="traces"}'
+        values: "1700x40"
+      - series: 'otelcol_exporter_queue_capacity{job="otel-collector", exporter="otlp_http/loki", data_type="logs"}'
+        values: "2000x40"
+      - series: 'otelcol_exporter_queue_size{job="otel-collector", exporter="otlp_http/loki", data_type="logs"}'
+        values: "100x40"
+      - series: 'otelcol_exporter_queue_capacity{job="otel-collector", exporter="otlp_http/prometheus", data_type="metrics"}'
+        values: "2000x40"
+      - series: 'otelcol_exporter_queue_size{job="otel-collector", exporter="otlp_http/prometheus", data_type="metrics"}'
+        values: "1980x40"
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: ForumKitCollectorQueueFilling
+        exp_alerts:
+          - exp_labels:
+              severity: ticket
+              component: collector
+              exporter: otlp_grpc/tempo
+            exp_annotations:
+              summary: "Collector queue for otlp_grpc/tempo above 80%"
+              description: "The persistent sending queue of otlp_grpc/tempo has been above 80% of its 2000-item capacity for 10 minutes. The downstream backend is slower than ingest or unavailable."
+              runbook: infrastructure/monitoring/RUNBOOK.md#collector-queue
+          - exp_labels:
+              severity: ticket
+              component: collector
+              exporter: otlp_http/prometheus
+            exp_annotations:
+              summary: "Collector queue for otlp_http/prometheus above 80%"
+              description: "The persistent sending queue of otlp_http/prometheus has been above 80% of its 2000-item capacity for 10 minutes. The downstream backend is slower than ingest or unavailable."
+              runbook: infrastructure/monitoring/RUNBOOK.md#collector-queue
+      - eval_time: 20m
+        alertname: ForumKitCollectorQueueNearFull
+        exp_alerts:
+          - exp_labels:
+              severity: page
+              component: collector
+              exporter: otlp_http/prometheus
+            exp_annotations:
+              summary: "Collector queue for otlp_http/prometheus above 95%"
+              description: "The persistent sending queue of otlp_http/prometheus has been above 95% for 5 minutes. New telemetry will be dropped imminently."
+              runbook: infrastructure/monitoring/RUNBOOK.md#collector-queue
+
+  - name: collector queue with zero capacity does not divide by zero
+    interval: 1m
+    input_series:
+      - series: 'otelcol_exporter_queue_capacity{job="otel-collector", exporter="otlp_grpc/tempo"}'
+        values: "0x40"
+      - series: 'otelcol_exporter_queue_size{job="otel-collector", exporter="otlp_grpc/tempo"}'
+        values: "10x40"
+    alert_rule_test:
+      - {eval_time: 20m, alertname: ForumKitCollectorQueueFilling, exp_alerts: []}
+      - {eval_time: 20m, alertname: ForumKitCollectorQueueNearFull, exp_alerts: []}
+
+  - name: collector memory above 85% of the limiter fires, low heap does not
+    interval: 1m
+    input_series:
+      - series: 'otelcol_process_runtime_heap_alloc_bytes{job="otel-collector", instance="a:8888"}'
+        values: "360000000x30"
+      - series: 'otelcol_process_runtime_heap_alloc_bytes{job="otel-collector", instance="b:8888"}'
+        values: "100000000x30"
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: ForumKitCollectorMemoryHigh
+        exp_alerts:
+          - exp_labels:
+              severity: ticket
+              component: collector
+              job: otel-collector
+              instance: a:8888
+            exp_annotations:
+              summary: "Collector heap above 85% of the memory limiter"
+              description: "The Collector Go heap has exceeded 85% of the 384 MiB memory_limiter limit for 10 minutes. The limiter will start refusing data."
+              runbook: infrastructure/monitoring/RUNBOOK.md#collector-queue
+
+  - name: telemetry ingest stopped fires only after spans were once accepted
+    interval: 1m
+    input_series:
+      # Accepted for 60 minutes, then flat.
+      - series: 'otelcol_receiver_accepted_spans{job="otel-collector", receiver="otlp", transport="grpc"}'
+        values: "0+1x60 60+0x120"
+    alert_rule_test:
+      - eval_time: 150m
+        alertname: ForumKitTelemetryIngestStopped
+        exp_alerts:
+          - exp_labels:
+              severity: info
+              component: collector
+            exp_annotations:
+              summary: "Collector accepted no spans for 30 minutes"
+              description: "Spans were accepted within the last 7 days but none in the last 30 minutes. This can be normal when no application is in use, or indicate a broken export path."
+              runbook: infrastructure/monitoring/RUNBOOK.md#telemetry-gap
+      # Still receiving at 50m: quiet.
+      - {eval_time: 50m, alertname: ForumKitTelemetryIngestStopped, exp_alerts: []}
+
+  - name: telemetry ingest stopped is gated when spans never arrived
+    interval: 1m
+    input_series:
+      # Flat counter from the first sample: nothing was ever accepted in the window.
+      - series: 'otelcol_receiver_accepted_spans{job="otel-collector", receiver="otlp", transport="grpc"}'
+        values: "5+0x180"
+    alert_rule_test:
+      - {eval_time: 150m, alertname: ForumKitTelemetryIngestStopped, exp_alerts: []}
+
+  - name: telemetry ingest stopped is silent when the series does not exist
+    interval: 1m
+    input_series:
+      - series: 'up{job="otel-collector", instance="otel-collector:8888"}'
+        values: "1x180"
+    alert_rule_test:
+      - {eval_time: 150m, alertname: ForumKitTelemetryIngestStopped, exp_alerts: []}
+
+  # ------------------------------------------------------------- prometheus
+  - name: prometheus storage near cap
+    interval: 1m
+    input_series:
+      - series: 'prometheus_tsdb_retention_limit_bytes{job="prometheus", instance="localhost:9090"}'
+        values: "8589934592x40"
+      - series: 'prometheus_tsdb_storage_blocks_bytes{job="prometheus", instance="localhost:9090"}'
+        values: "6500000000x40"
+      - series: 'prometheus_tsdb_wal_storage_size_bytes{job="prometheus", instance="localhost:9090"}'
+        values: "500000000x40"
+    alert_rule_test:
+      - eval_time: 25m
+        alertname: ForumKitPrometheusStorageNearCap
+        exp_alerts:
+          - exp_labels:
+              severity: ticket
+              component: prometheus
+              job: prometheus
+              instance: localhost:9090
+            exp_annotations:
+              summary: "Prometheus storage above 80% of the size cap"
+              description: "Blocks plus WAL exceed 80% of the configured size retention. Past the cap Prometheus deletes the oldest blocks, shortening the 30-day history."
+              runbook: infrastructure/monitoring/RUNBOOK.md#disk-and-retention
+
+  - name: prometheus storage below cap or without a cap stays quiet
+    interval: 1m
+    input_series:
+      - series: 'prometheus_tsdb_retention_limit_bytes{job="prometheus", instance="localhost:9090"}'
+        values: "8589934592x40"
+      - series: 'prometheus_tsdb_storage_blocks_bytes{job="prometheus", instance="localhost:9090"}'
+        values: "1000000000x40"
+      - series: 'prometheus_tsdb_wal_storage_size_bytes{job="prometheus", instance="localhost:9090"}'
+        values: "100000000x40"
+      - series: 'prometheus_tsdb_retention_limit_bytes{job="prometheus", instance="nocap:9090"}'
+        values: "0x40"
+      - series: 'prometheus_tsdb_storage_blocks_bytes{job="prometheus", instance="nocap:9090"}'
+        values: "9000000000x40"
+      - series: 'prometheus_tsdb_wal_storage_size_bytes{job="prometheus", instance="nocap:9090"}'
+        values: "100000000x40"
+    alert_rule_test:
+      - {eval_time: 25m, alertname: ForumKitPrometheusStorageNearCap, exp_alerts: []}
+
+  - name: prometheus size retention, storage errors, scrape limits
+    interval: 1m
+    input_series:
+      - series: 'prometheus_tsdb_size_retentions_total{job="prometheus", instance="localhost:9090"}'
+        values: "0+0x5 1+0x30"
+      - series: 'prometheus_tsdb_wal_corruptions_total{job="prometheus", instance="localhost:9090"}'
+        values: "0+0x5 1+0x30"
+      - series: 'prometheus_tsdb_compactions_failed_total{job="prometheus", instance="localhost:9090"}'
+        values: "0x35"
+      - series: 'prometheus_target_scrapes_exceeded_sample_limit_total{job="prometheus", instance="localhost:9090"}'
+        values: "0+0x5 3+0x30"
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: ForumKitPrometheusSizeRetentionActive
+        exp_alerts:
+          - exp_labels:
+              severity: ticket
+              component: prometheus
+              job: prometheus
+              instance: localhost:9090
+            exp_annotations:
+              summary: "Prometheus deleted blocks because of the size cap"
+              description: "Size-based retention removed blocks in the last hour, so history is shorter than the 30-day target. Reduce series or raise the cap with disk."
+              runbook: infrastructure/monitoring/RUNBOOK.md#disk-and-retention
+      - eval_time: 10m
+        alertname: ForumKitPrometheusStorageErrors
+        exp_alerts:
+          - exp_labels:
+              severity: page
+              component: prometheus
+            exp_annotations:
+              summary: "Prometheus TSDB reported a WAL, compaction or reload failure"
+              description: "A WAL corruption, WAL write/truncation failure, failed compaction or failed block reload was counted in the last 15 minutes. Check disk space and volume health."
+              runbook: infrastructure/monitoring/RUNBOOK.md#disk-and-retention
+      - eval_time: 10m
+        alertname: ForumKitPrometheusScrapeLimitExceeded
+        exp_alerts:
+          - exp_labels:
+              severity: ticket
+              component: prometheus
+            exp_annotations:
+              summary: "A Prometheus scrape exceeded a configured limit"
+              description: "A scrape was rejected for exceeding a sample, body-size or label limit in the last 15 minutes."
+              runbook: infrastructure/monitoring/RUNBOOK.md#stack-target-down
+      # The step is more than 15 minutes old.
+      - {eval_time: 30m, alertname: ForumKitPrometheusStorageErrors, exp_alerts: []}
+      - {eval_time: 30m, alertname: ForumKitPrometheusScrapeLimitExceeded, exp_alerts: []}
+
+  - name: prometheus counters that never moved do not alert
+    interval: 1m
+    input_series:
+      - series: 'prometheus_tsdb_size_retentions_total{job="prometheus", instance="localhost:9090"}'
+        values: "0x40"
+      - series: 'prometheus_tsdb_wal_corruptions_total{job="prometheus", instance="localhost:9090"}'
+        values: "0x40"
+    alert_rule_test:
+      - {eval_time: 20m, alertname: ForumKitPrometheusSizeRetentionActive, exp_alerts: []}
+      - {eval_time: 20m, alertname: ForumKitPrometheusStorageErrors, exp_alerts: []}
+
+  - name: prometheus high series count
+    interval: 1m
+    input_series:
+      - series: 'prometheus_tsdb_head_series{job="prometheus", instance="localhost:9090"}'
+        values: "250000x40"
+      - series: 'prometheus_tsdb_head_series{job="prometheus", instance="small:9090"}'
+        values: "4000x40"
+    alert_rule_test:
+      - eval_time: 25m
+        alertname: ForumKitPrometheusHighSeriesCount
+        exp_alerts:
+          - exp_labels:
+              severity: ticket
+              component: prometheus
+              job: prometheus
+              instance: localhost:9090
+            exp_annotations:
+              summary: "Prometheus head series above 200k"
+              description: "The active series count is far above the expected few thousand. A label with unbounded values may have entered."
+              runbook: infrastructure/monitoring/RUNBOOK.md#disk-and-retention
+
+  - name: prometheus config reload, alertmanager discovery and notifications
+    interval: 1m
+    input_series:
+      - series: 'prometheus_config_last_reload_successful{job="prometheus", instance="localhost:9090"}'
+        values: "0x30"
+      - series: 'prometheus_notifications_alertmanagers_discovered{job="prometheus", instance="localhost:9090"}'
+        values: "0x30"
+      - series: 'prometheus_notifications_errors_total{job="prometheus", instance="localhost:9090", alertmanager="http://alertmanager:9093/api/v2/alerts"}'
+        values: "0+2x30"
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: ForumKitPrometheusConfigReloadFailed
+        exp_alerts:
+          - exp_labels:
+              severity: ticket
+              component: prometheus
+              job: prometheus
+              instance: localhost:9090
+            exp_annotations:
+              summary: "Prometheus configuration reload failed"
+              description: "The last configuration or rule reload failed; Prometheus keeps running the previous configuration."
+              runbook: infrastructure/monitoring/RUNBOOK.md#stack-target-down
+      - eval_time: 15m
+        alertname: ForumKitPrometheusNoAlertmanager
+        exp_alerts:
+          - exp_labels:
+              severity: page
+              component: prometheus
+              job: prometheus
+              instance: localhost:9090
+            exp_annotations:
+              summary: "Prometheus has no Alertmanager discovered"
+              description: "No Alertmanager instance is configured or reachable, so no alert can be delivered."
+              runbook: infrastructure/monitoring/RUNBOOK.md#stack-target-down
+      - eval_time: 15m
+        alertname: ForumKitPrometheusNotificationsFailing
+        exp_alerts:
+          - exp_labels:
+              severity: page
+              component: prometheus
+            exp_annotations:
+              summary: "Prometheus cannot deliver alerts to Alertmanager"
+              description: "Notification errors or drops were observed for 5 minutes. Alerts may not reach Alertmanager."
+              runbook: infrastructure/monitoring/RUNBOOK.md#stack-target-down
+
+  - name: prometheus healthy reload, discovery and notifications stay quiet
+    interval: 1m
+    input_series:
+      - series: 'prometheus_config_last_reload_successful{job="prometheus", instance="localhost:9090"}'
+        values: "1x30"
+      - series: 'prometheus_notifications_alertmanagers_discovered{job="prometheus", instance="localhost:9090"}'
+        values: "1x30"
+      - series: 'prometheus_notifications_errors_total{job="prometheus", instance="localhost:9090"}'
+        values: "0x30"
+      - series: 'prometheus_notifications_dropped_total{job="prometheus", instance="localhost:9090"}'
+        values: "0x30"
+    alert_rule_test:
+      - {eval_time: 15m, alertname: ForumKitPrometheusConfigReloadFailed, exp_alerts: []}
+      - {eval_time: 15m, alertname: ForumKitPrometheusNoAlertmanager, exp_alerts: []}
+      - {eval_time: 15m, alertname: ForumKitPrometheusNotificationsFailing, exp_alerts: []}
+
+  - name: prometheus rule evaluation failures and slow groups
+    interval: 1m
+    input_series:
+      - series: 'prometheus_rule_evaluation_failures_total{job="prometheus", rule_group="/etc/prometheus/rules/application.yml;forumkit-application"}'
+        values: "0+0x5 2+0x30"
+      - series: 'prometheus_rule_group_last_duration_seconds{job="prometheus", rule_group="slow;group"}'
+        values: "45x30"
+      - series: 'prometheus_rule_group_interval_seconds{job="prometheus", rule_group="slow;group"}'
+        values: "30x30"
+      - series: 'prometheus_rule_group_last_duration_seconds{job="prometheus", rule_group="fast;group"}'
+        values: "0.1x30"
+      - series: 'prometheus_rule_group_interval_seconds{job="prometheus", rule_group="fast;group"}'
+        values: "30x30"
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: ForumKitPrometheusRuleEvaluationFailing
+        exp_alerts:
+          - exp_labels:
+              severity: ticket
+              component: prometheus
+              rule_group: "/etc/prometheus/rules/application.yml;forumkit-application"
+            exp_annotations:
+              summary: "Prometheus rule group /etc/prometheus/rules/application.yml;forumkit-application has evaluation failures"
+              description: "Rules in the group failed to evaluate in the last 15 minutes, so alerts from this group may be silent."
+              runbook: infrastructure/monitoring/RUNBOOK.md#stack-target-down
+      - eval_time: 20m
+        alertname: ForumKitPrometheusRuleGroupSlow
+        exp_alerts:
+          - exp_labels:
+              severity: ticket
+              component: prometheus
+              rule_group: "slow;group"
+            exp_annotations:
+              summary: "Rule group slow;group takes longer than its interval"
+              description: "Evaluations are being skipped because the group runs longer than its evaluation interval."
+              runbook: infrastructure/monitoring/RUNBOOK.md#stack-target-down
+
+  # ----------------------------------------------------------- alertmanager
+  - name: alertmanager notification failures and reload failure
+    interval: 1m
+    input_series:
+      - series: 'alertmanager_notifications_failed_total{job="alertmanager", integration="webhook"}'
+        values: "0+1x40"
+      - series: 'alertmanager_notifications_failed_total{job="alertmanager", integration="email"}'
+        values: "0x40"
+      - series: 'alertmanager_config_last_reload_successful{job="alertmanager", instance="alertmanager:9093"}'
+        values: "0x40"
+    alert_rule_test:
+      - eval_time: 25m
+        alertname: ForumKitAlertmanagerNotificationsFailing
+        exp_alerts:
+          - exp_labels:
+              severity: ticket
+              component: alertmanager
+              integration: webhook
+            exp_annotations:
+              summary: "Alertmanager notifications via webhook are failing"
+              description: "Alertmanager failed to deliver notifications through webhook for 10 minutes."
+              runbook: infrastructure/monitoring/RUNBOOK.md#stack-target-down
+      - eval_time: 25m
+        alertname: ForumKitAlertmanagerConfigReloadFailed
+        exp_alerts:
+          - exp_labels:
+              severity: ticket
+              component: alertmanager
+              job: alertmanager
+              instance: alertmanager:9093
+            exp_annotations:
+              summary: "Alertmanager configuration reload failed"
+              description: "The last Alertmanager configuration reload failed; routing continues with the previous configuration."
+              runbook: infrastructure/monitoring/RUNBOOK.md#stack-target-down
+
+  # ------------------------------------------------------------------- loki
+  - name: loki discards are grouped by reason and drop the tenant label
+    interval: 1m
+    input_series:
+      - series: 'loki_discarded_samples_total{job="loki", reason="rate_limited", tenant="fake", retention_hours="720", policy="", format="otlp"}'
+        values: "0+0x5 10+0x30"
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: ForumKitLokiDiscardingLogs
+        exp_alerts:
+          - exp_labels:
+              severity: ticket
+              component: loki
+              reason: rate_limited
+            exp_annotations:
+              summary: "Loki is discarding log lines (reason rate_limited)"
+              description: "Loki rejected log lines in the last 15 minutes (rate limit, too old, or line too long). Logs are being lost."
+              runbook: infrastructure/monitoring/RUNBOOK.md#collector-queue
+      - {eval_time: 30m, alertname: ForumKitLokiDiscardingLogs, exp_alerts: []}
+
+  - name: loki flush failure and panic
+    interval: 1m
+    input_series:
+      - series: 'loki_ingester_chunks_flush_failures_total{job="loki", instance="loki:3100"}'
+        values: "0+0x5 1+0x30"
+      - series: 'loki_panic_total{job="loki", instance="loki:3100"}'
+        values: "0x35"
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: ForumKitLokiFlushFailing
+        exp_alerts:
+          - exp_labels:
+              severity: page
+              component: loki
+            exp_annotations:
+              summary: "Loki reported a flush failure, full WAL disk or panic"
+              description: "Chunk flushes failed, the WAL disk was full or Loki panicked in the last 15 minutes. Log data may be lost."
+              runbook: infrastructure/monitoring/RUNBOOK.md#disk-and-retention
+      - {eval_time: 30m, alertname: ForumKitLokiFlushFailing, exp_alerts: []}
+
+  - name: loki retention stale fires only after a successful run, gauge 0 is gated
+    interval: 1m
+    input_series:
+      - series: 'loki_compactor_apply_retention_last_successful_run_timestamp_seconds{job="loki", instance="stale:3100"}'
+        values: "1x500"
+      - series: 'loki_compactor_apply_retention_last_successful_run_timestamp_seconds{job="loki", instance="never:3100"}'
+        values: "0x500"
+    alert_rule_test:
+      - eval_time: 7h
+        alertname: ForumKitLokiRetentionStale
+        exp_alerts:
+          - exp_labels:
+              severity: ticket
+              component: loki
+              job: loki
+              instance: stale:3100
+            exp_annotations:
+              summary: "Loki retention has not run for over 6 hours"
+              description: "The compactor has not applied retention recently; logs older than 30 days may be kept and disk may fill."
+              runbook: infrastructure/monitoring/RUNBOOK.md#disk-and-retention
+      - {eval_time: 1h, alertname: ForumKitLokiRetentionStale, exp_alerts: []}
+
+  # ------------------------------------------------------------------ tempo
+  - name: tempo refused spans and flush or compaction errors
+    interval: 1m
+    input_series:
+      - series: 'tempo_receiver_refused_spans{job="tempo", receiver="otlp/otlp_receiver", transport="grpc"}'
+        values: "0+0x5 4+0x30"
+      - series: 'tempo_live_store_local_failed_flushes_total{job="tempo", instance="tempo:3200"}'
+        values: "0+0x5 1+0x30"
+      - series: 'tempodb_compaction_errors_total{job="tempo", instance="tempo:3200"}'
+        values: "0x35"
+    alert_rule_test:
+      - eval_time: 8m
+        alertname: ForumKitTempoRefusingSpans
+        exp_alerts:
+          - exp_labels:
+              severity: ticket
+              component: tempo
+              receiver: otlp/otlp_receiver
+            exp_annotations:
+              summary: "Tempo receiver otlp/otlp_receiver refused spans"
+              description: "Tempo refused spans in the last 10 minutes (limits or overload). The Collector retries within its queue."
+              runbook: infrastructure/monitoring/RUNBOOK.md#collector-queue
+      - eval_time: 10m
+        alertname: ForumKitTempoFlushOrCompactionFailing
+        exp_alerts:
+          - exp_labels:
+              severity: ticket
+              component: tempo
+            exp_annotations:
+              summary: "Tempo reported a block flush, compaction or retention error"
+              description: "A live-store completion or flush failed, or compaction/retention errored in the last 15 minutes. Traces may be delayed or retained too long (14-day target)."
+              runbook: infrastructure/monitoring/RUNBOOK.md#disk-and-retention
+      - {eval_time: 30m, alertname: ForumKitTempoRefusingSpans, exp_alerts: []}
+      - {eval_time: 30m, alertname: ForumKitTempoFlushOrCompactionFailing, exp_alerts: []}

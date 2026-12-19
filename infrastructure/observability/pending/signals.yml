@@ -1,0 +1,55 @@
+signals:
+  - signal: ECS and Auto Scaling capacity
+    intended_source: CloudWatch ECS and EC2 Auto Scaling metrics
+    expected_metric: "AWS/ECS CPUUtilization, MemoryUtilization; AWS/AutoScaling GroupDesiredCapacity, GroupInServiceInstances"
+    owner_milestone: FK-003A
+    status: pending-instrumentation
+    blocked_by: ECS runtime and Auto Scaling group metrics collection
+  - signal: Database pool saturation
+    intended_source: Application connection pool instrumentation
+    expected_metric: unverified
+    owner_milestone: Application database instrumentation follow-up
+    status: pending-instrumentation
+    blocked_by: Pool acquisition and saturation instrumentation
+  - signal: Aurora connections and replica lag
+    intended_source: CloudWatch Aurora metrics
+    expected_metric: "AWS/RDS DatabaseConnections, AuroraReplicaLag"
+    owner_milestone: FK-003A
+    status: pending-instrumentation
+    blocked_by: Aurora deployment and alarm configuration
+  - signal: SQS age, depth and dead-letter queue
+    intended_source: CloudWatch metrics for source queue and dead-letter queue
+    expected_metric: "AWS/SQS ApproximateAgeOfOldestMessage, ApproximateNumberOfMessagesVisible, ApproximateNumberOfMessagesNotVisible"
+    owner_milestone: FK-003A
+    status: pending-instrumentation
+    blocked_by: Solver queue and dead-letter queue deployment and alarm configuration
+  - signal: Solver job duration
+    intended_source: Solver job lifecycle instrumentation
+    expected_metric: unverified
+    owner_milestone: Solver job runtime follow-up
+    status: pending-instrumentation
+    blocked_by: Job execution lifecycle and duration instrumentation
+  - signal: SES delivery
+    intended_source: CloudWatch SES event metrics
+    expected_metric: "AWS/SES Delivery, Bounce, Complaint"
+    owner_milestone: Mail transport follow-up
+    status: pending-instrumentation
+    blocked_by: Approved SES transport and event publishing
+  - signal: Check-in health
+    intended_source: Check-in service instrumentation
+    expected_metric: unverified
+    owner_milestone: Check-in implementation follow-up
+    status: pending-instrumentation
+    blocked_by: Check-in workflow and aggregate outcome instrumentation
+  - signal: Cost and host capacity
+    intended_source: CloudWatch billing and EC2 metrics
+    expected_metric: "AWS/Billing EstimatedCharges; AWS/EC2 CPUUtilization"
+    owner_milestone: FK-003A
+    status: pending-instrumentation
+    blocked_by: Billing metric opt-in, infrastructure sizing and alarm thresholds
+  - signal: gRPC status and error rate
+    intended_source: gRPC server instrumentation
+    expected_metric: unverified
+    owner_milestone: Application RPC instrumentation follow-up
+    status: pending-instrumentation
+    blocked_by: Bounded status instrumentation and error-rate thresholds

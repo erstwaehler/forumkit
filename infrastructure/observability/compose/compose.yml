@@ -1,0 +1,191 @@
+# ForumKit self-hosted observability stack (FK-003C).
+#
+# Optional and NOT part of `just dev`. Start through `just o11y dev up` (scripts/o11y), which creates the
+# data directory, ingest token and admin password first. Direct use:
+#   O11Y_ENV=dev O11Y_DATA_DIR=... docker compose --env-file ../versions.env -f compose.yml --profile full up
+# Profiles: full, collector, prometheus, loki, tempo, grafana, alertmanager (each component can run alone).
+# Every published port is bound to ${O11Y_BIND} (loopback by default). Nothing here is public.
+name: forumkit-o11y-${O11Y_ENV:-dev}
+
+x-hardening: &hardening
+  user: "${O11Y_UID:-1000}:${O11Y_GID:-1000}"
+  read_only: true
+  tmpfs: ["/tmp:mode=1777,size=64m"]
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  restart: unless-stopped
+  networks: [o11y]
+  logging:
+    driver: json-file
+    options: {max-size: "10m", max-file: "3"}
+
+services:
+  otel-collector:
+    <<: *hardening
+    image: ${OTELCOL_IMAGE}:${OTELCOL_VERSION}
+    profiles: [full, collector]
+    command:
+      - --config=/etc/otelcol/common.yaml
+      - --config=/etc/otelcol/${O11Y_COLLECTOR_PROFILE:-local}.yaml
+    ports:
+      - "${O11Y_BIND:-127.0.0.1}:${O11Y_PORT_OTLP_GRPC:-24317}:4317"
+      - "${O11Y_BIND:-127.0.0.1}:${O11Y_PORT_OTLP_HTTP:-24318}:4318"
+      - "127.0.0.1:${O11Y_PORT_COLLECTOR_HEALTH:-23133}:13133"
+    volumes:
+      - ${O11Y_CONFIG_DIR:-../config}/collector:/etc/otelcol:ro,z
+      - ${O11Y_DATA_DIR}/data/collector:/var/lib/otelcol/queue:Z
+      - ${O11Y_TARGETS_DIR:-${O11Y_DATA_DIR}/targets}:/etc/otelcol/targets:ro,z
+      - ${O11Y_SECRETS_DIR:-${O11Y_DATA_DIR}/secrets}/ingest-token:/run/secrets/o11y-ingest-token:ro,z
+    mem_limit: ${O11Y_MEM_COLLECTOR:-512m}
+    cpus: 1.0
+    stop_grace_period: 30s
+    depends_on:
+      prometheus: {condition: service_started, required: false}
+      loki: {condition: service_started, required: false}
+      tempo: {condition: service_started, required: false}
+
+  prometheus:
+    <<: *hardening
+    image: ${PROMETHEUS_IMAGE}:${PROMETHEUS_VERSION}
+    profiles: [full, prometheus]
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=${O11Y_PROM_RETENTION_TIME:-30d}
+      - --storage.tsdb.retention.size=${O11Y_PROM_RETENTION_SIZE:-8GB}
+      - --storage.tsdb.wal-compression
+      - --web.listen-address=0.0.0.0:9090
+      - --web.enable-otlp-receiver
+      - --query.timeout=30s
+      - --query.max-samples=20000000
+    ports:
+      - "127.0.0.1:${O11Y_PORT_PROMETHEUS:-29090}:9090"
+    volumes:
+      - ${O11Y_CONFIG_DIR:-../config}/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro,z
+      - ${O11Y_CONFIG_DIR:-../config}/prometheus/rules:/etc/prometheus/rules:ro,z
+      - ${O11Y_DATA_DIR}/data/prometheus:/prometheus:Z
+    healthcheck:
+      test: [CMD, wget, -q, --spider, "http://127.0.0.1:9090/-/ready"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 20s
+    mem_limit: ${O11Y_MEM_PROMETHEUS:-1g}
+    cpus: 1.0
+    stop_grace_period: 120s
+
+  loki:
+    <<: *hardening
+    image: ${LOKI_IMAGE}:${LOKI_VERSION}
+    profiles: [full, loki]
+    command: [-config.file=/etc/loki/loki.yaml, -config.expand-env=true]
+    environment:
+      LOKI_OBJECT_STORE: ${O11Y_OBJECT_STORE:-filesystem}
+      LOKI_S3_BUCKET: ${LOKI_S3_BUCKET:-unused-local}
+      LOKI_S3_KMS_KEY_ARN: ${LOKI_S3_KMS_KEY_ARN:-unused-local}
+      LOKI_INDEX_PREFIX: ${LOKI_INDEX_PREFIX:-index_}
+      AWS_REGION: ${AWS_REGION:-eu-central-1}
+    ports:
+      - "127.0.0.1:${O11Y_PORT_LOKI:-23100}:3100"
+    volumes:
+      - ${O11Y_CONFIG_DIR:-../config}/loki/loki.yaml:/etc/loki/loki.yaml:ro,z
+      - ${O11Y_DATA_DIR}/data/loki:/loki:Z
+      - ${O11Y_DATA_DIR}/objects/loki:/objects/loki:Z
+    mem_limit: ${O11Y_MEM_LOKI:-768m}
+    cpus: 1.0
+    stop_grace_period: 120s
+
+  tempo:
+    <<: *hardening
+    image: ${TEMPO_IMAGE}:${TEMPO_VERSION}
+    profiles: [full, tempo]
+    command: [-config.file=/etc/tempo/tempo.yaml, -config.expand-env=true, -target=all]
+    environment:
+      TEMPO_BACKEND: ${O11Y_TEMPO_BACKEND:-local}
+      TEMPO_S3_BUCKET: ${TEMPO_S3_BUCKET:-unused-local}
+      TEMPO_S3_PREFIX: ${TEMPO_S3_PREFIX:-tempo}
+      TEMPO_S3_KMS_KEY_ARN: ${TEMPO_S3_KMS_KEY_ARN:-unused-local}
+      AWS_REGION: ${AWS_REGION:-eu-central-1}
+    ports:
+      - "127.0.0.1:${O11Y_PORT_TEMPO:-23200}:3200"
+    volumes:
+      - ${O11Y_CONFIG_DIR:-../config}/tempo/tempo.yaml:/etc/tempo/tempo.yaml:ro,z
+      - ${O11Y_DATA_DIR}/data/tempo:/var/tempo:Z
+      - ${O11Y_TEMPO_OBJECTS_DIR:-${O11Y_DATA_DIR}/objects/tempo}:/objects/tempo:Z
+    mem_limit: ${O11Y_MEM_TEMPO:-1g}
+    cpus: 1.0
+    # flush_op_timeout is 5m; the controller waits for a clean exit and records the result.
+    stop_grace_period: 330s
+
+  alertmanager:
+    <<: *hardening
+    image: ${ALERTMANAGER_IMAGE}:${ALERTMANAGER_VERSION}
+    profiles: [full, alertmanager]
+    command:
+      - --config.file=/etc/alertmanager/alertmanager.yml
+      - --storage.path=/alertmanager
+      - --web.listen-address=0.0.0.0:9093
+      - --cluster.listen-address=
+    ports:
+      - "127.0.0.1:${O11Y_PORT_ALERTMANAGER:-29093}:9093"
+    volumes:
+      - ${O11Y_CONFIG_DIR:-../config}/alertmanager/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro,z
+      - ${O11Y_DATA_DIR}/data/alertmanager:/alertmanager:Z
+    healthcheck:
+      test: [CMD, wget, -q, --spider, "http://127.0.0.1:9093/-/ready"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 10s
+    mem_limit: ${O11Y_MEM_ALERTMANAGER:-128m}
+    cpus: 0.5
+    stop_grace_period: 30s
+
+  grafana:
+    <<: *hardening
+    image: ${GRAFANA_IMAGE}:${GRAFANA_VERSION}
+    profiles: [full, grafana]
+    read_only: false # Grafana writes plugin/temp state under /var/lib/grafana (the persistent volume)
+    environment:
+      GF_SERVER_HTTP_ADDR: 0.0.0.0
+      GF_SERVER_ROOT_URL: http://127.0.0.1:${O11Y_PORT_GRAFANA:-23000}
+      GF_SECURITY_ADMIN_USER: forumkit-admin
+      GF_SECURITY_ADMIN_PASSWORD__FILE: /run/secrets/grafana-admin-password
+      GF_SECURITY_DISABLE_GRAVATAR: "true"
+      GF_SECURITY_COOKIE_SAMESITE: strict
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_AUTH_ANONYMOUS_ENABLED: "false"
+      GF_AUTH_DISABLE_LOGIN_FORM: "false"
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+      GF_ANALYTICS_CHECK_FOR_PLUGIN_UPDATES: "false"
+      GF_PLUGINS_PREINSTALL_DISABLED: "true"
+      GF_PLUGINS_PLUGIN_ADMIN_ENABLED: "false"
+      GF_PUBLIC_DASHBOARDS_ENABLED: "false"
+      GF_SNAPSHOTS_EXTERNAL_ENABLED: "false"
+      GF_METRICS_ENABLED: "true"
+      GF_LOG_MODE: console
+      GF_LOG_CONSOLE_FORMAT: json
+      GF_UNIFIED_ALERTING_ENABLED: "false"
+      GF_ALERTING_ENABLED: "false"
+      GF_PATHS_PROVISIONING: /etc/grafana/provisioning
+    ports:
+      - "127.0.0.1:${O11Y_PORT_GRAFANA:-23000}:3000"
+    volumes:
+      - ${O11Y_CONFIG_DIR:-../config}/grafana/provisioning:/etc/grafana/provisioning:ro,z
+      - ${O11Y_CONFIG_DIR:-../config}/grafana/dashboards:/etc/grafana/dashboards:ro,z
+      - ${O11Y_DATA_DIR}/data/grafana:/var/lib/grafana:Z
+      - ${O11Y_SECRETS_DIR:-${O11Y_DATA_DIR}/secrets}/grafana-admin-password:/run/secrets/grafana-admin-password:ro,z
+    healthcheck:
+      test: [CMD, wget, -q, --spider, "http://127.0.0.1:3000/api/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+    mem_limit: ${O11Y_MEM_GRAFANA:-512m}
+    cpus: 1.0
+    stop_grace_period: 30s
+
+networks:
+  o11y:
+    driver: bridge

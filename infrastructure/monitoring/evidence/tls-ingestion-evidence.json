@@ -1,0 +1,450 @@
+{
+  "schema": "forumkit-o11y-tls-ingestion-evidence/v1",
+  "status": "passed",
+  "note": "Local rootless-container test with synthetic payloads and a throwaway PKI. Not production evidence.",
+  "ran_at": "2026-12-19T19:29:37Z",
+  "platform": "x86_64",
+  "tools": {
+    "container_engine": "podman version 5.8.9",
+    "curl": "curl 8.18.0",
+    "openssl": "OpenSSL 3.6.5"
+  },
+  "collector": {
+    "image": "docker.io/otel/opentelemetry-collector-contrib",
+    "version": "0.166.0",
+    "digest": "sha256:3e18fe04181de50bdd72e23ad4a4d6214b54351e63d496f1c58127cc4541ad7f"
+  },
+  "test_setup": {
+    "configs_under_test": ["common.yaml", "host.yaml", "host-mtls.overlay.yaml"],
+    "test_only_override": "exporters replaced by the debug exporter so no backends are needed; receivers, TLS, auth and processors are the production files",
+    "bind": "127.0.0.1 only",
+    "ports": {
+      "grpc": 34317,
+      "http": 34318,
+      "health": 34133
+    }
+  },
+  "startup_to_healthy_ms": {
+    "host_profile": 1243,
+    "mtls_profile": 1109
+  },
+  "summary": {
+    "total": 42,
+    "passed": 42,
+    "failed": 0
+  },
+  "cases": [
+    {
+      "profile": "host",
+      "protocol": "tls",
+      "name": "tls13-accepted-4318",
+      "expected": "true",
+      "actual": "true",
+      "pass": true,
+      "detail": "negotiated TLSv1.3: true"
+    },
+    {
+      "profile": "host",
+      "protocol": "tls",
+      "name": "tls13-accepted-4317",
+      "expected": "true",
+      "actual": "true",
+      "pass": true,
+      "detail": "negotiated TLSv1.3: true"
+    },
+    {
+      "profile": "host",
+      "protocol": "tls",
+      "name": "tls12-refused-4318",
+      "expected": "false",
+      "actual": "false",
+      "pass": true,
+      "detail": "negotiated TLSv1.2: false"
+    },
+    {
+      "profile": "host",
+      "protocol": "tls",
+      "name": "tls12-refused-4317",
+      "expected": "false",
+      "actual": "false",
+      "pass": true,
+      "detail": "negotiated TLSv1.2: false"
+    },
+    {
+      "profile": "host",
+      "protocol": "http",
+      "name": "tls12-client-with-valid-token-refused",
+      "expected": "000",
+      "actual": "000",
+      "pass": true,
+      "detail": "curl_exit=35",
+      "latency_ms": 2
+    },
+    {
+      "profile": "host",
+      "protocol": "http",
+      "name": "plaintext-http-to-tls-port-not-accepted",
+      "expected": "not2xx",
+      "actual": "000",
+      "pass": true,
+      "detail": "curl_exit=56",
+      "latency_ms": 1
+    },
+    {
+      "profile": "host",
+      "protocol": "grpc",
+      "name": "plaintext-h2c-to-tls-port-not-accepted",
+      "expected": "true",
+      "actual": "true",
+      "pass": true,
+      "detail": "http=000 grpc_status=none curl_exit=16"
+    },
+    {
+      "profile": "host",
+      "protocol": "http",
+      "name": "valid-token-trace",
+      "expected": "2xx",
+      "actual": "200",
+      "pass": true,
+      "detail": "curl_exit=0",
+      "latency_ms": 8
+    },
+    {
+      "profile": "host",
+      "protocol": "http",
+      "name": "valid-token-metric",
+      "expected": "2xx",
+      "actual": "200",
+      "pass": true,
+      "detail": "curl_exit=0",
+      "latency_ms": 7
+    },
+    {
+      "profile": "host",
+      "protocol": "http",
+      "name": "valid-token-log",
+      "expected": "2xx",
+      "actual": "200",
+      "pass": true,
+      "detail": "curl_exit=0",
+      "latency_ms": 13
+    },
+    {
+      "profile": "host",
+      "protocol": "http",
+      "name": "valid-token-with-optional-client-cert-still-accepted",
+      "expected": "2xx",
+      "actual": "200",
+      "pass": true,
+      "detail": "curl_exit=0",
+      "latency_ms": 7
+    },
+    {
+      "profile": "host",
+      "protocol": "http",
+      "name": "missing-token",
+      "expected": "401",
+      "actual": "401",
+      "pass": true,
+      "detail": "curl_exit=0",
+      "latency_ms": 6
+    },
+    {
+      "profile": "host",
+      "protocol": "http",
+      "name": "wrong-token",
+      "expected": "401",
+      "actual": "401",
+      "pass": true,
+      "detail": "curl_exit=0",
+      "latency_ms": 6
+    },
+    {
+      "profile": "host",
+      "protocol": "http",
+      "name": "malformed-body-valid-token",
+      "expected": "400",
+      "actual": "400",
+      "pass": true,
+      "detail": "curl_exit=0",
+      "latency_ms": 6
+    },
+    {
+      "profile": "host",
+      "protocol": "grpc",
+      "name": "valid-token",
+      "expected": "0",
+      "actual": "0",
+      "pass": true,
+      "detail": "http=200 curl_exit=0",
+      "latency_ms": 6
+    },
+    {
+      "profile": "host",
+      "protocol": "grpc",
+      "name": "missing-token",
+      "expected": "16",
+      "actual": "16",
+      "pass": true,
+      "detail": "http=200 curl_exit=0",
+      "latency_ms": 7
+    },
+    {
+      "profile": "host",
+      "protocol": "grpc",
+      "name": "wrong-token",
+      "expected": "16",
+      "actual": "16",
+      "pass": true,
+      "detail": "http=200 curl_exit=0",
+      "latency_ms": 6
+    },
+    {
+      "profile": "host",
+      "protocol": "binding",
+      "name": "published-ports-exactly-otlp-and-health",
+      "expected": "13133/tcp -> 127.0.0.1:34133;4317/tcp -> 127.0.0.1:34317;4318/tcp -> 127.0.0.1:34318;",
+      "actual": "13133/tcp -> 127.0.0.1:34133;4317/tcp -> 127.0.0.1:34317;4318/tcp -> 127.0.0.1:34318;",
+      "pass": true,
+      "detail": "listeners=127.0.0.1:34133;127.0.0.1:34317;127.0.0.1:34318;"
+    },
+    {
+      "profile": "host",
+      "protocol": "binding",
+      "name": "collector-self-metrics-port-8888-not-published",
+      "expected": "false",
+      "actual": "false",
+      "pass": true,
+      "detail": "127.0.0.1:8888"
+    },
+    {
+      "profile": "host",
+      "protocol": "http",
+      "name": "unsafe-attributes-trace-accepted",
+      "expected": "2xx",
+      "actual": "200",
+      "pass": true,
+      "detail": "curl_exit=0",
+      "latency_ms": 6
+    },
+    {
+      "profile": "host",
+      "protocol": "http",
+      "name": "unsafe-log-body-accepted",
+      "expected": "2xx",
+      "actual": "200",
+      "pass": true,
+      "detail": "curl_exit=0",
+      "latency_ms": 6
+    },
+    {
+      "profile": "host",
+      "protocol": "sanitize",
+      "name": "unsafe-span-surviving-attribute-keys",
+      "expected": "redaction.masked.count,redaction.redacted.count,rpc.method,rpc.service",
+      "actual": "redaction.masked.count,redaction.redacted.count,rpc.method,rpc.service",
+      "pass": true,
+      "detail": "6 unsafe attributes sent: 3 removed by the allow-list, 2 deleted by transform, 1 allowed key with an e-mail value masked; plus 1 allowed attribute"
+    },
+    {
+      "profile": "host",
+      "protocol": "sanitize",
+      "name": "unsafe-markers-absent-from-collector-output",
+      "expected": "0",
+      "actual": "0",
+      "pass": true,
+      "detail": "occurrences of the 6 unsafe synthetic markers in debug output + logs"
+    },
+    {
+      "profile": "host",
+      "protocol": "sanitize",
+      "name": "synthetic-spans-did-reach-debug-output",
+      "expected": "true",
+      "actual": "true",
+      "pass": true,
+      "detail": "positive control: the unsafe span name itself was exported, so the absence above is meaningful"
+    },
+    {
+      "profile": "host",
+      "protocol": "sanitize",
+      "name": "allowed-attribute-rpc.service-kept",
+      "expected": "true",
+      "actual": "true",
+      "pass": true,
+      "detail": "allow-listed attribute survives"
+    },
+    {
+      "profile": "host",
+      "protocol": "sanitize",
+      "name": "bearer-token-absent-from-collector-logs",
+      "expected": "0",
+      "actual": "0",
+      "pass": true,
+      "detail": "occurrences of the generated token in container logs"
+    },
+    {
+      "profile": "host",
+      "protocol": "sanitize",
+      "name": "log-body-with-password-word-redacted",
+      "expected": "true",
+      "actual": "true",
+      "pass": true,
+      "detail": "transform/drop-free-form replaced the body"
+    },
+    {
+      "profile": "mtls",
+      "protocol": "tls",
+      "name": "tls12-refused-4318",
+      "expected": "false",
+      "actual": "false",
+      "pass": true,
+      "detail": "negotiated TLSv1.2: false"
+    },
+    {
+      "profile": "mtls",
+      "protocol": "http",
+      "name": "no-client-cert-with-valid-token",
+      "expected": "000",
+      "actual": "000",
+      "pass": true,
+      "detail": "curl_exit=55",
+      "latency_ms": 5
+    },
+    {
+      "profile": "mtls",
+      "protocol": "http",
+      "name": "client-cert-from-other-ca-with-valid-token",
+      "expected": "000",
+      "actual": "000",
+      "pass": true,
+      "detail": "curl_exit=55",
+      "latency_ms": 6
+    },
+    {
+      "profile": "mtls",
+      "protocol": "http",
+      "name": "valid-client-cert-valid-token-trace",
+      "expected": "2xx",
+      "actual": "200",
+      "pass": true,
+      "detail": "curl_exit=0",
+      "latency_ms": 9
+    },
+    {
+      "profile": "mtls",
+      "protocol": "http",
+      "name": "valid-client-cert-valid-token-metric",
+      "expected": "2xx",
+      "actual": "200",
+      "pass": true,
+      "detail": "curl_exit=0",
+      "latency_ms": 10
+    },
+    {
+      "profile": "mtls",
+      "protocol": "http",
+      "name": "valid-client-cert-valid-token-log",
+      "expected": "2xx",
+      "actual": "200",
+      "pass": true,
+      "detail": "curl_exit=0",
+      "latency_ms": 9
+    },
+    {
+      "profile": "mtls",
+      "protocol": "http",
+      "name": "valid-client-cert-missing-token",
+      "expected": "401",
+      "actual": "401",
+      "pass": true,
+      "detail": "curl_exit=0",
+      "latency_ms": 8
+    },
+    {
+      "profile": "mtls",
+      "protocol": "http",
+      "name": "valid-client-cert-wrong-token",
+      "expected": "401",
+      "actual": "401",
+      "pass": true,
+      "detail": "curl_exit=0",
+      "latency_ms": 10
+    },
+    {
+      "profile": "mtls",
+      "protocol": "http",
+      "name": "valid-client-cert-malformed-body",
+      "expected": "400",
+      "actual": "400",
+      "pass": true,
+      "detail": "curl_exit=0",
+      "latency_ms": 8
+    },
+    {
+      "profile": "mtls",
+      "protocol": "grpc",
+      "name": "no-client-cert-with-valid-token",
+      "expected": "fail",
+      "actual": "fail",
+      "pass": true,
+      "detail": "http=000 curl_exit=55",
+      "latency_ms": 5
+    },
+    {
+      "profile": "mtls",
+      "protocol": "grpc",
+      "name": "client-cert-from-other-ca-with-valid-token",
+      "expected": "fail",
+      "actual": "fail",
+      "pass": true,
+      "detail": "http=000 curl_exit=55",
+      "latency_ms": 6
+    },
+    {
+      "profile": "mtls",
+      "protocol": "grpc",
+      "name": "valid-client-cert-valid-token",
+      "expected": "0",
+      "actual": "0",
+      "pass": true,
+      "detail": "http=200 curl_exit=0",
+      "latency_ms": 12
+    },
+    {
+      "profile": "mtls",
+      "protocol": "grpc",
+      "name": "valid-client-cert-missing-token",
+      "expected": "16",
+      "actual": "16",
+      "pass": true,
+      "detail": "http=200 curl_exit=0",
+      "latency_ms": 8
+    },
+    {
+      "profile": "mtls",
+      "protocol": "binding",
+      "name": "published-ports-exactly-otlp-and-health",
+      "expected": "13133/tcp -> 127.0.0.1:34133;4317/tcp -> 127.0.0.1:34317;4318/tcp -> 127.0.0.1:34318;",
+      "actual": "13133/tcp -> 127.0.0.1:34133;4317/tcp -> 127.0.0.1:34317;4318/tcp -> 127.0.0.1:34318;",
+      "pass": true,
+      "detail": "listeners=127.0.0.1:34133;127.0.0.1:34317;127.0.0.1:34318;"
+    },
+    {
+      "profile": "mtls",
+      "protocol": "binding",
+      "name": "collector-self-metrics-port-8888-not-published",
+      "expected": "false",
+      "actual": "false",
+      "pass": true,
+      "detail": "127.0.0.1:8888"
+    }
+  ],
+  "not_tested": [
+    "Core or any application exporter presenting a client certificate (unverified; only curl was used as a client)",
+    "gRPC request bodies with spans: gRPC cases send an empty ExportTraceServiceRequest, which proves TLS, client-cert and bearer-token enforcement and framing but not span content",
+    "TLS listeners behind a real private IP, security groups, or ALPN/HTTP2 behaviour of production clients",
+    "arm64 runtime (no emulation on the test host)",
+    "certificate rotation/reload, revocation, and expiry handling",
+    "delivery to Prometheus/Loki/Tempo and the persistent sending queues (exporters were replaced by the debug exporter)"
+  ]
+}
