@@ -14,7 +14,7 @@ just o11y dev retire [--apply]                 # retention plan (dry run by defa
 just o11y prod <command> --dry-run --operation-id <id>   # prints the plan; no AWS access in FK-003C
 ```
 
-Until the root Justfile imports the module, use `just --justfile justfiles/o11y.just ...`.
+The root Justfile mounts this module (FK-003D). `just --justfile justfiles/o11y.just ...` also still works.
 
 ## Rules that never bend
 

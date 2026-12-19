@@ -142,19 +142,21 @@ and the runner says so. `setup --rotate-secrets` explicitly generates new role
 passwords and a new Better Auth secret and re-provisions the roles. Passwords are
 read only from the environment, never from arguments, and are never printed.
 
-Until the integration change imports these recipes into the root Justfile, use:
+The root Justfile imports these recipes (FK-003D):
 
 ```sh
-just --justfile justfiles/local.just local-setup
-just --justfile justfiles/local.just dev
-just --justfile justfiles/local.just dev web
-just --justfile justfiles/local.just dev core
-just --justfile justfiles/local.just dev identity
-just --justfile justfiles/local.just dev-list
-just --justfile justfiles/local.just dev-logs
-just --justfile justfiles/local.just dev-down
-just --justfile justfiles/local.just dev-clean delete-<printed-instance-id>
-just --justfile justfiles/local.just dev-down-all
+just local-setup
+just dev
+just dev web
+just dev core
+just dev identity
+just dev-list
+just dev-logs
+just dev-down
+just dev-clean delete-<printed-instance-id>
+just dev-down-all
+just dev-telemetry on|off|status   # optional trace export to `just o11y dev up`; off by default
+just dev-telemetry-canary          # one synthetic GetServiceInfo trace, verified in Tempo
 ```
 
 The equivalent script actions are `setup`, `dev [stack|web|core|identity|email|solver]`,
@@ -269,10 +271,14 @@ observability is off; no LGTM processes or collector access are required. A
 future C collector interface must be integrated explicitly rather than inheriting
 arbitrary cloud OTel settings.
 
-For later root Justfile integration, rename existing Compose `dev`, `dev-email`,
-and `dev-observe` to `dev-compose`, `dev-compose-email`, and `dev-compose-observe`,
-then import `justfiles/local.just` and resolve its working-directory setting for
-the root. This task intentionally leaves the root recipes and Compose unchanged.
+FK-003D renamed the Compose recipes `dev`, `dev-email` and `dev-observe` to
+`dev-compose`, `dev-compose-email` and `dev-compose-observe`, and imported
+`justfiles/local.just` into the root Justfile. Native recipes run from the
+repository root. The root loads `.env` for Compose, but the native runner builds
+every child environment from its allowlist, so `.env` values never reach native
+services. Trace export is the only OTel setting the runner passes, and only after
+`just dev-telemetry on` (endpoint must be loopback; the token is read from the
+git-ignored observability data directory at service start).
 
 ## Native verification
 
@@ -284,7 +290,7 @@ load tests. Existing Compose instructions follow and remain usable.
 
 ```sh
 just setup
-just dev
+just dev-compose
 ```
 
 `just setup` copies `.env.example` to ignored `.env` if needed, installs Bun dependencies from `bun.lock`, and fetches Cargo dependencies from `Cargo.lock`. The Compose stack includes PostgreSQL, a repeatable database-bootstrap job, Core and Identity migrations, Core, Identity, the TanStack web app and Traefik. Both migrations wait for PostgreSQL readiness and successful bootstrap completion. Open `http://forumkit.localhost:8080`; the development status screen makes a real native gRPC `GetServiceInfo` call and shows a bounded unavailable message if Core cannot be reached.
@@ -293,13 +299,13 @@ The local database listens only on `127.0.0.1:5432`. Web traffic enters through 
 
 PostgreSQL does not automatically restart after a local startup failure. This
 lets Compose report one actionable error instead of repeatedly restarting a
-broken database container. Fix the reported cause, then rerun `just dev`.
+broken database container. Fix the reported cause, then rerun `just dev-compose`.
 
 Optional profiles:
 
 ```sh
-just dev-email       # Adds Mailpit and the Mailer; mail is captured locally
-just dev-observe     # Adds OTel Collector, Prometheus and Grafana
+just dev-compose-email     # Adds Mailpit and the Mailer; mail is captured locally
+just dev-compose-observe   # Adds OTel Collector, Prometheus and Grafana
 ```
 
 Mailpit UI is at `http://localhost:8025`; Grafana is at `http://localhost:3002`; Prometheus is at `http://localhost:9090`. All are loopback-only. Never change the local mail transport to a public SMTP host; production delivery is not implemented.
@@ -309,9 +315,10 @@ Mailpit UI is at `http://localhost:8025`; Grafana is at `http://localhost:3002`;
 | Command | Action |
 | --- | --- |
 | `just setup` | Prepare local environment and install dependencies |
-| `just dev` | Build and run the core local Compose profile |
-| `just dev-email` | Run Core profile plus local Mailpit and Mailer |
-| `just dev-observe` | Run Core profile with optional observability |
+| `just dev` | Run the native per-worktree stack (FK-003B); see above |
+| `just dev-compose` | Build and run the core local Compose profile |
+| `just dev-compose-email` | Run Core profile plus local Mailpit and Mailer |
+| `just dev-compose-observe` | Run Core profile with optional observability |
 | `just down` | Stop project profiles |
 | `just build` | Build web and Rust workspace |
 | `just check` | Lint, typecheck, Rust fmt/Clippy and Buf checks |
@@ -336,7 +343,7 @@ To reset the synthetic local database, stop the stack and remove the named `post
 
 ## Shutdown and troubleshooting
 
-Use Ctrl-C for foreground `just dev`; use `just down` to stop detached/test profiles. If ports conflict, update the local `.env` port values. If generated contracts differ, run `just generate` and commit the source plus generated TypeScript outputs. If the gRPC status view is unavailable, inspect Core migration and startup logs before increasing deadlines.
+Use Ctrl-C for foreground `just dev-compose`; use `just down` to stop detached/test profiles. If ports conflict, update the local `.env` port values. If generated contracts differ, run `just generate` and commit the source plus generated TypeScript outputs. If the gRPC status view is unavailable, inspect Core migration and startup logs before increasing deadlines.
 
 The development status route is only served with `APP_ENV=development`; it intentionally returns not found when `APP_ENV` is unset, invalid, or production. It is not a production health endpoint.
 

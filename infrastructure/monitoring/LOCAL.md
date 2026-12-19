@@ -24,7 +24,7 @@ just --justfile justfiles/o11y.just crash-drill   # SIGKILL a real freeze/backup
 just --justfile justfiles/o11y.just tls-check      # TLS 1.3 / mTLS / bearer-token ingestion test of the pinned Collector (ports 34317/34318/34133)
 just --justfile justfiles/o11y.just s3-test        # S3 adapter + staged restore against a LOCAL S3-compatible service (moto, loopback; ~13 min; first run needs PyPI once)
 ```
-(`just o11y dev up` once the root Justfile imports `mod o11y 'justfiles/o11y.just'`.) Endpoints, loopback only: OTLP/HTTP `127.0.0.1:24318`, OTLP/gRPC `:24317`,
+(The root Justfile mounts the module, so `just o11y dev up` etc. work too.) Endpoints, loopback only: OTLP/HTTP `127.0.0.1:24318`, OTLP/gRPC `:24317`,
 Grafana `:23000` (user `forumkit-admin`), Prometheus `:29090`, Loki `:23100`, Tempo `:23200`, Alertmanager `:29093`. Ports and limits are overridable through
 `O11Y_PORT_*` / `O11Y_MEM_*` (see `compose/compose.yml`).
 

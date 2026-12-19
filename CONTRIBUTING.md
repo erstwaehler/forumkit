@@ -11,7 +11,7 @@ dependency. Then run:
 
 ```bash
 just setup
-just dev
+just dev-compose   # containers; or `just local-setup` once, then `just dev` for the native runner
 ```
 
 See [local development](docs/operations/local-development.md) for all commands.

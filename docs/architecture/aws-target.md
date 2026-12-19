@@ -1,6 +1,6 @@
 # Proposed AWS target
 
-Status: Proposed design only. No account, infrastructure, provider configuration, state backend, or AWS resource exists in this repository yet. The lifecycle, state, network, cost, command, and implementation details are in [FK-003](fk-003.md).
+Status: Proposed design only. No AWS account or resource exists. OpenTofu modules, roots and the lifecycle controller exist in [`infrastructure/opentofu`](../../infrastructure/opentofu/README.md) and are tested offline only (see [FK-003D integration](fk-003d-integration.md)); nothing has been applied. The lifecycle, state, network, cost, command, and implementation details are in [FK-003](fk-003.md).
 
 ## Environment isolation
 

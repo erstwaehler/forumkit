@@ -61,7 +61,7 @@ Sizes are test assumptions, not validated capacity.
 ## Commands
 
 ```sh
-just --justfile justfiles/cloud.just --working-directory . cloud-check      # offline, no credentials
+just cloud-check      # offline, no credentials
 just cloud-bootstrap dev            # once per account (see docs/bootstrap.md)
 just cloud dev dead|slim|live       # plan, approve each digest, apply in stages
 just cloud-status dev               # desired vs observed, residual billable resources

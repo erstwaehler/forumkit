@@ -35,7 +35,7 @@ No images, secrets, certificates, or hostnames are needed for `dead`.
 
 ```sh
 # 0. Offline gate (no credentials)
-just --justfile justfiles/cloud.just --working-directory . cloud-check
+just cloud-check
 
 # 1. Credentials for the Development account only
 aws sso login --profile forumkit-dev-admin

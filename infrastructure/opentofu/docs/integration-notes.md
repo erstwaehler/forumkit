@@ -6,7 +6,7 @@ deliberately not made here.
 
 ## Root `Justfile` (integration)
 
-Import the recipes:
+Done in FK-003D (`docs/architecture/fk-003d-integration.md`). Import the recipes:
 
 ```just
 import 'justfiles/cloud.just'
