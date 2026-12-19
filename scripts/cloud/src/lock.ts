@@ -269,8 +269,9 @@ export function fence(
     }
     const { record, etag } = current;
     if (request.operationId !== undefined && record.operation_id !== request.operationId) {
+      // Refused before anything is written: fencing never adopts another operation's lock.
       return yield* Effect.fail(
-        fail('stale-lock-unproven', 'The held lock belongs to a different operation.'),
+        fail('lock-held', 'The held lock belongs to a different operation; not fencing it.'),
       );
     }
     if (record.execution_id !== request.priorExecutionId) {

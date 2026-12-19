@@ -121,46 +121,78 @@ const CLOUD_CODE_FOR_O11Y_KIND: Record<ExitKind, ErrorCode> = {
   timeout: 'o11y-timeout',
 };
 
+/** FK-003C's controller refuses production until its execution is enabled (exit 3, this code on stderr). */
+export const CONTROLLER_PROD_PENDING = 'prod_execution_pending';
+
+function lastLine(text: string): string {
+  return (
+    text
+      .split('\n')
+      .map((l) => l.trim())
+      .filter((l) => l.length > 0)
+      .at(-1) ?? ''
+  );
+}
+
 /**
- * Interprets one FK-003C CLI invocation. The exit code and the envelope must
- * agree; any disagreement or unknown code fails closed as a contract violation
- * (never as success).
+ * Interprets one invocation of FK-003C's `scripts/o11y/controller`.
+ *
+ * Output format (differs from the lock CLIs on purpose; FK-003C implemented it first):
+ * - exit 0: stdout carries exactly one JSON document, the result.
+ * - exit != 0: the last stderr line is `{"error": <code>, "kind": <exit kind>, "message": <text>}`.
+ *
+ * The exit code and the stderr kind must agree. Anything else (no result,
+ * unknown kind, a shell or SSM failure code) fails closed as a contract
+ * violation, never as success. Exit 3 with `prod_execution_pending` means the
+ * controller is not available for that environment yet: `o11y-unavailable`.
  */
-export function interpretO11yResult(exitCode: number, stdout: string): unknown {
-  const envelope = parseEnvelope(stdout);
-  if (!envelope) {
-    throw fail(
-      'contract-violation',
-      `The observability CLI exited ${exitCode} without a ${LIFECYCLE_CONTRACT} result line.`,
-    );
-  }
+export function interpretControllerResult(
+  exitCode: number,
+  stdout: string,
+  stderr: string,
+): unknown {
   if (exitCode === 0) {
-    if (!envelope.ok) {
-      throw fail('contract-violation', 'The observability CLI exited 0 with an error result.');
+    try {
+      return JSON.parse(lastLine(stdout));
+    } catch {
+      throw fail(
+        'contract-violation',
+        'The observability controller exited 0 without a JSON result document.',
+      );
     }
-    return envelope.result;
   }
-  if (envelope.ok) {
+  let parsed: { error?: unknown; kind?: unknown; message?: unknown };
+  try {
+    parsed = JSON.parse(lastLine(stderr));
+  } catch {
     throw fail(
       'contract-violation',
-      `The observability CLI exited ${exitCode} with a success result.`,
+      `The observability controller exited ${exitCode} without an error document.`,
     );
   }
-  const kind = envelope.error.kind;
-  if (ExitCode[kind] !== exitCode) {
+  const kind = parsed.kind;
+  if (typeof kind !== 'string' || !(kind in ExitCode) || ExitCode[kind as ExitKind] !== exitCode) {
     throw fail(
       'contract-violation',
-      `The observability CLI exit code ${exitCode} does not match its error kind ${kind}.`,
+      `The observability controller exit code ${exitCode} does not match its error kind.`,
     );
   }
+  const code = typeof parsed.error === 'string' ? parsed.error : 'unknown';
+  if (exitCode === ExitCode.precondition && code === CONTROLLER_PROD_PENDING) {
+    throw fail(
+      'o11y-unavailable',
+      'The FK-003C observability controller is not enabled for this environment yet.',
+    );
+  }
+  const message = typeof parsed.message === 'string' ? parsed.message.slice(0, 300) : '';
   throw new CloudError({
-    code: CLOUD_CODE_FOR_O11Y_KIND[kind],
-    message: `Observability ${envelope.error.code}: ${envelope.error.message}`,
+    code: CLOUD_CODE_FOR_O11Y_KIND[kind as ExitKind],
+    message: `Observability ${code}: ${message}`,
   });
 }
 
 /** Reads that may be retried. Mutations are never re-sent blindly. */
-export const RETRYABLE_O11Y_COMMANDS = new Set(['status']);
+export const RETRYABLE_O11Y_COMMANDS = new Set(['inspect', 'verify-manifest']);
 
 /** Archive keys (manifests are write-once; assets are content addressed). */
 export function manifestKey(environment: Environment, backupId: string): string {
@@ -279,26 +311,24 @@ export function changedSince(
   });
 }
 
-/** Owner handle flags passed to a nested FK-003C freeze. */
-export function nestedFreezeArgs(
+/**
+ * Arguments of a nested freeze (after the `freeze` verb). The handle is the **parent** (Cloud) owner
+ * handle; FK-003C derives the child operation `freeze-<parent operation>` and
+ * makes a repeated call for the same parent return the same manifest.
+ */
+export function controllerFreezeArgs(
   environment: Environment,
-  childOperationId: string,
-  parent: { operation_id: string; execution_id: string; fencing_generation: number },
-  approvalRef: string,
+  owner: { operation_id: string; execution_id: string; fencing_generation: number },
 ): string[] {
   return [
+    '--env',
     environment,
-    'freeze',
     '--operation-id',
-    childOperationId,
-    '--parent-operation-id',
-    parent.operation_id,
-    '--parent-execution-id',
-    parent.execution_id,
-    '--parent-fencing-generation',
-    String(parent.fencing_generation),
-    '--approval-ref',
-    approvalRef,
-    '--resume-if-in-progress',
+    owner.operation_id,
+    '--execution-id',
+    owner.execution_id,
+    '--fencing-generation',
+    String(owner.fencing_generation),
+    '--json',
   ];
 }

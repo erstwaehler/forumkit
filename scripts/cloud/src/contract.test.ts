@@ -1,21 +1,21 @@
 import { describe, expect, test } from 'bun:test';
 import {
-  ARCHIVE_PREFIX,
   assetsIntact,
   changedSince,
+  controllerFreezeArgs,
   ExitCode,
   errorEnvelope,
   exitKindFor,
-  interpretO11yResult,
+  interpretControllerResult,
   LIFECYCLE_CONTRACT,
   MANIFEST_VERSION,
   manifestKey,
-  nestedFreezeArgs,
   okEnvelope,
   parseEnvelope,
   parseManifestForCloud,
 } from './contract';
-import { canonicalJson, sha256 } from './json-store';
+import { canonicalJson } from './json-store';
+import { sealedManifest } from './testing/manifest-fixture';
 import { CloudError, fail } from './types';
 
 // Shared vectors: FK-003C's tests should assert the same values.
@@ -69,13 +69,14 @@ describe('envelopes and exit codes', () => {
   });
 });
 
-function o11yError(kind: keyof typeof ExitCode, code = 'x') {
-  return JSON.stringify({
-    contract: LIFECYCLE_CONTRACT,
-    ok: false,
-    error: { kind, code, message: 'm' },
-  });
-}
+// Recorded from FK-003C's scripts/o11y/controller (branch feat/observability-runtime-recovery, 6bd2780).
+const REAL_INSPECT_DEV =
+  '{"host":"absent","instanceId":null,"volumeIds":[],"dataVolumeState":"empty","telemetryObjects":0,"manifests":[],"inProgressFreeze":null,"startedSinceLatestManifest":true}\n';
+const REAL_PROD_PENDING =
+  '{"error":"prod_execution_pending","kind":"precondition","message":"production execution of the observability controller is not enabled in FK-003C"}\n';
+
+const controllerError = (kind: keyof typeof ExitCode, code = 'x') =>
+  `${JSON.stringify({ error: code, kind, message: 'm' })}\n`;
 
 function codeOf(run: () => unknown): string {
   try {
@@ -86,9 +87,28 @@ function codeOf(run: () => unknown): string {
   return 'no-error';
 }
 
-describe('interpreting FK-003C results', () => {
-  test('success needs exit 0 and ok:true', () => {
-    expect(interpretO11yResult(0, okEnvelope({ backup_id: 'b' }))).toEqual({ backup_id: 'b' });
+describe('interpreting FK-003C controller results', () => {
+  test('success returns the single JSON document on stdout', () => {
+    expect(interpretControllerResult(0, REAL_INSPECT_DEV, '')).toMatchObject({
+      host: 'absent',
+      inProgressFreeze: null,
+    });
+    expect(interpretControllerResult(0, 'log\n{"verified":true,"reason":"ok"}\n', 'x')).toEqual({
+      verified: true,
+      reason: 'ok',
+    });
+  });
+
+  test('production pending (exit 3) is reported as unavailable, not as a rejection', () => {
+    expect(codeOf(() => interpretControllerResult(3, '', REAL_PROD_PENDING))).toBe(
+      'o11y-unavailable',
+    );
+    // Any other precondition refusal stays a rejection.
+    expect(
+      codeOf(() =>
+        interpretControllerResult(3, '', controllerError('precondition', 'state_exists')),
+      ),
+    ).toBe('o11y-rejected');
   });
 
   test.each([
@@ -100,59 +120,43 @@ describe('interpreting FK-003C results', () => {
     [9, 'timeout', 'o11y-timeout'],
     [1, 'unexpected', 'o11y-failed'],
   ] as const)('exit %d (%s) maps to %s', (exit, kind, code) => {
-    expect(codeOf(() => interpretO11yResult(exit, o11yError(kind)))).toBe(code);
+    expect(codeOf(() => interpretControllerResult(exit, '', controllerError(kind)))).toBe(code);
   });
 
-  test('disagreement between exit code and envelope fails closed', () => {
-    expect(codeOf(() => interpretO11yResult(0, o11yError('lock')))).toBe('contract-violation');
-    expect(codeOf(() => interpretO11yResult(5, okEnvelope({})))).toBe('contract-violation');
-    expect(codeOf(() => interpretO11yResult(4, o11yError('integrity')))).toBe('contract-violation');
-    expect(codeOf(() => interpretO11yResult(0, 'not json'))).toBe('contract-violation');
-    expect(codeOf(() => interpretO11yResult(137, ''))).toBe('contract-violation');
+  test('anything that disagrees or is missing fails closed as a contract violation', () => {
+    // exit 0 with no document, or with garbage
+    expect(codeOf(() => interpretControllerResult(0, '', ''))).toBe('contract-violation');
+    expect(codeOf(() => interpretControllerResult(0, 'not json', ''))).toBe('contract-violation');
+    // exit code and error kind disagree
+    expect(codeOf(() => interpretControllerResult(4, '', controllerError('integrity')))).toBe(
+      'contract-violation',
+    );
+    // shell, SSM or runtime failures that print no error document
+    expect(codeOf(() => interpretControllerResult(127, '', 'bun: not found\n'))).toBe(
+      'contract-violation',
+    );
+    expect(codeOf(() => interpretControllerResult(255, '', ''))).toBe('contract-violation');
+    // a kind that is not in the table
+    expect(codeOf(() => interpretControllerResult(3, '', '{"error":"x","kind":"nope"}\n'))).toBe(
+      'contract-violation',
+    );
   });
 
-  test('errors are CloudErrors', () => {
+  test('errors are CloudErrors and truncate long messages', () => {
     try {
-      interpretO11yResult(4, o11yError('lock'));
+      interpretControllerResult(
+        4,
+        '',
+        `${JSON.stringify({ error: 'fenced', kind: 'lock', message: 'z'.repeat(1000) })}\n`,
+      );
     } catch (error) {
       expect(error).toBeInstanceOf(CloudError);
+      expect((error as CloudError).message.length).toBeLessThan(400);
     }
   });
 });
 
-function manifest(overrides: Record<string, unknown> = {}) {
-  const asset = (name: string) => ({
-    key: `${ARCHIVE_PREFIX}/dev/assets/op-1/${name}.tar.gz-abc`,
-    version_id: `v-${name}`,
-    size: 10,
-    sha256: 'abc',
-  });
-  const body: Record<string, unknown> = {
-    manifest_version: MANIFEST_VERSION,
-    environment: 'dev',
-    backup_id: 'b-1',
-    operation_id: 'op-1',
-    kind: 'freeze',
-    created_at: '2026-12-19T10:00:00.000Z',
-    completed_at: '2026-12-19T10:05:00.000Z',
-    host: {
-      instance_id: 'i-0123456789abcdef0',
-      volumes: [{ id: 'vol-0123456789abcdef0', role: 'data' }],
-    },
-    components: {
-      prometheus: { archive: asset('prometheus') },
-      config: { archive: asset('config') },
-    },
-    object_inventories: [{ store: 'loki', inventory: asset('loki-inventory') }],
-    completion: {
-      state: 'complete',
-      verified_at: '2026-12-19T10:05:00.000Z',
-      all_assets_verified: true,
-    },
-    ...overrides,
-  };
-  return JSON.stringify({ ...body, manifest_sha256: sha256(canonicalJson(body)) });
-}
+const manifest = sealedManifest;
 
 describe('manifest checks', () => {
   test('a sealed freeze manifest bound to a host verifies', () => {
@@ -216,27 +220,22 @@ describe('manifest checks', () => {
   });
 });
 
-test('nested freeze passes the full parent handle', () => {
+test('nested freeze passes the parent (Cloud) handle with the controller flags', () => {
   expect(
-    nestedFreezeArgs(
-      'prod',
-      'op-1-o11y',
-      { operation_id: 'op-1', execution_id: 'e-1', fencing_generation: 7 },
-      'approvals/prod/op-1/abc.json',
-    ),
+    controllerFreezeArgs('dev', {
+      operation_id: 'op-1',
+      execution_id: 'e-1',
+      fencing_generation: 7,
+    }),
   ).toEqual([
-    'prod',
-    'freeze',
+    '--env',
+    'dev',
     '--operation-id',
-    'op-1-o11y',
-    '--parent-operation-id',
     'op-1',
-    '--parent-execution-id',
+    '--execution-id',
     'e-1',
-    '--parent-fencing-generation',
+    '--fencing-generation',
     '7',
-    '--approval-ref',
-    'approvals/prod/op-1/abc.json',
-    '--resume-if-in-progress',
+    '--json',
   ]);
 });

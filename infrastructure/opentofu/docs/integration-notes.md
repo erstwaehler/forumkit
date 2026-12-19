@@ -52,14 +52,16 @@ a repository setting outside this change.
 
 ## FK-003C (observability)
 
-Adopt [lifecycle contract v1](lifecycle-contract.md) or propose changes. The
-nine changes it needs are listed under
-[Changes FK-003C needs](lifecycle-contract.md#changes-fk-003c-needs). In short:
-v1 envelope, flag-based lock CLI calls, nested freeze flags, parent handle
-validation through the lock object, host IDs in manifests, two secrets
-instead of four, the `/usr/local/bin/forumkit-o11y` wrapper with Bun, the
-`ForumKitO11yState=initialized` tag, and an `https://` Collector endpoint.
-Also supply `host_user_data_base64`, `image_repository_arns`, and
+FK-003C's controller implements the verbs in
+[lifecycle contract v1](lifecycle-contract.md#observability-controller-fk-003c-provides),
+and its lock tests were run against FK-003A's real lock CLI code
+([results](lifecycle-contract.md#verified-against-fk-003c-2026-12-19)).
+What is still open, with owners, is in
+[Remaining dependencies](lifecycle-contract.md#remaining-dependencies). In short:
+move `CloudOperationLock` to the v1 syntax, wire the controller entry point to
+the Cloud lock (production stays `prod_execution_pending` until then), decide
+how the host verifies the parent handle, and install Bun on the host. Also
+supply `host_user_data_base64`, `image_repository_arns`, and
 `retention_controller_role_arns` (matching `version_admin_principal_arns`).
 
 ## Documentation outside this boundary

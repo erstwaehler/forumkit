@@ -144,9 +144,13 @@ describe('operation-lock CLI (contract v1)', () => {
       'CI run cancelled by operator',
     ];
     expect((await lock(...base, '--operation-id', 'op-1')).exitCode).toBe(3);
-    expect(
-      (await lock(...base, '--operation-id', 'op-9', '--confirm-prior-terminated')).exitCode,
-    ).toBe(3);
+    // A different operation's lock is never fenced: exit 4, nothing written.
+    const other = await lock(...base, '--operation-id', 'op-9', '--confirm-prior-terminated');
+    expect(other.exitCode).toBe(4);
+    expect(other.envelope).toMatchObject({ error: { code: 'lock-held' } });
+    expect(h.store.json<{ fencing_generation: number }>('locks/dev.json')?.fencing_generation).toBe(
+      1,
+    );
     const ok = await lock(...base, '--operation-id', 'op-1', '--confirm-prior-terminated');
     expect(ok.exitCode).toBe(0);
     expect(ok.envelope).toMatchObject({ result: { execution_id: 'e-2', fencing_generation: 2 } });
