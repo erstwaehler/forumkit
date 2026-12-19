@@ -1,0 +1,11 @@
+{
+  "schema": 1,
+  "images": {},
+  "secret_arns": {},
+  "database_ca_bundle_parameter_arn": null,
+  "public_hostname": null,
+  "acm_certificate_arn": null,
+  "identity_public_callback": false,
+  "slim_jobs_enabled": false,
+  "o11y_in_slim": false
+}
