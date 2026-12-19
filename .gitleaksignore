@@ -1,0 +1,4 @@
+# Gitleaks fingerprints reviewed as false positives. Each entry needs a reason; maintainer approval required.
+# FK-003C redaction unit test uses the synthetic, non-credential string AKIA + ABCDEFGHIJKLMNOP to prove that
+# redact() strips access-key-shaped values. The commit is already pushed and cannot be rewritten without a force-push.
+0460220ab622c5d3cbe99942dd95f5980eedba57:scripts/o11y/test/adapters.test.ts:aws-access-token:172
