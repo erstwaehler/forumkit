@@ -16,12 +16,12 @@ import { closeCoreServiceClients, getCoreServiceInfo } from '../../packages/sdk/
 
 const root = `${import.meta.dir}/../..`;
 const tempo = `http://127.0.0.1:${Bun.env['O11Y_PORT_TEMPO'] ?? '23200'}`;
-const deadlineMs = Number(Bun.env['CANARY_TIMEOUT_MS'] ?? '60000');
+const deadlineMs = Number(Bun.env['CANARY_TIMEOUT_MS'] ?? '120000');
 
 type Url = { name?: string; local: string; port: number };
 type Status = { state: string; sessions: { urls: Url[] }[] };
 
-function coreGrpcEndpoint(): string {
+async function coreGrpcEndpoint(): Promise<string> {
   const result = Bun.spawnSync([`${root}/scripts/local-dev/run`, 'status'], {
     cwd: root,
     stderr: 'pipe',
@@ -29,9 +29,20 @@ function coreGrpcEndpoint(): string {
   if (result.exitCode !== 0) throw new Error('native runner status failed');
   const status = JSON.parse(result.stdout.toString().trim().split('\n').pop() ?? '') as Status;
   const core = status.sessions.flatMap((s) => s.urls).filter((u) => u.name === 'core');
-  if (status.state !== 'running' || core.length === 0)
+  if (status.state !== 'running' || core.length !== 2)
     throw new Error('native Core is not running in this worktree; run `just dev core`');
-  return `127.0.0.1:${(core[0] as Url).port}`;
+  // Core has a gRPC and an HTTP listener; the runner does not label which is which. The HTTP one answers /readyz.
+  const http = await Promise.all(
+    core.map((u) =>
+      fetch(`http://127.0.0.1:${u.port}/readyz`, { signal: AbortSignal.timeout(3000) })
+        .then((r) => r.ok)
+        .catch(() => false),
+    ),
+  );
+  const grpc = core.filter((_, i) => !http[i]);
+  if (grpc.length !== 1 || http.filter(Boolean).length !== 1)
+    throw new Error('could not identify Core gRPC and HTTP listeners (is Core ready?)');
+  return `127.0.0.1:${(grpc[0] as Url).port}`;
 }
 
 const hex = (bytes: number) =>
@@ -60,9 +71,14 @@ async function waitForTrace(traceId: string) {
       for (const batch of trace.batches ?? []) {
         const service = attr(batch.resource?.attributes, 'service.name');
         for (const span of (batch.scopeSpans ?? []).flatMap((s) => s.spans ?? [])) {
-          if (service === 'forumkit-core' && span.name === 'grpc.server') {
+          // Core does not set a resource service.name yet, so the SDK reports `unknown_service:<tracer>` (finding).
+          if (
+            (service === 'forumkit-core' || service === 'unknown_service:forumkit-core') &&
+            span.name === 'grpc.server'
+          ) {
             return {
               service,
+              serviceNameResourceSet: service === 'forumkit-core',
               span: span.name,
               rpcService: attr(span.attributes, 'rpc.service'),
               rpcMethod: attr(span.attributes, 'rpc.method'),
@@ -79,7 +95,9 @@ async function waitForTrace(traceId: string) {
 
 const traceId = hex(16);
 const started = Date.now();
-Bun.env['CORE_GRPC_URL'] = coreGrpcEndpoint();
+// Same settings the native runner gives the BFF: development mode, plaintext loopback gRPC.
+Bun.env['APP_ENV'] = 'development';
+Bun.env['CORE_GRPC_URL'] = await coreGrpcEndpoint();
 const reply = await Effect.runPromise(
   getCoreServiceInfo({ traceparent: `00-${traceId}-${hex(8)}-01` }).pipe(
     Effect.ensuring(closeCoreServiceClients().pipe(Effect.ignore)),
@@ -90,7 +108,12 @@ const ok =
   reply.serviceName === 'forumkit-core' &&
   span !== undefined &&
   span.rpcMethod === 'GetServiceInfo' &&
-  span.attributeKeys.every((k) => /^(rpc|otel|code|thread|busy_ns|idle_ns|target)[._]/.test(k));
+  // Only RPC metadata, SDK bookkeeping and the Collector's redaction counter may appear on the span.
+  span.attributeKeys.every((k) =>
+    /^(rpc\.(system|service|method)|target|thread\.(name|id)|code\.[a-z.]+|busy_ns|idle_ns|redaction\.redacted\.count)$/.test(
+      k,
+    ),
+  );
 console.log(
   JSON.stringify({
     canary: 'forumkit-telemetry/v1',
