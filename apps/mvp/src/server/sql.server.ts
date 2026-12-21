@@ -23,6 +23,9 @@ export interface EventRow {
   readonly organizationId: string;
   readonly archivedAt: Date | null;
   readonly collectNames: boolean;
+  readonly marketCapacity: number | null;
+  readonly solverPolicy: 'lexicographic' | 'weighted';
+  readonly rankWeights: ReadonlyArray<number>;
 }
 
 /**
@@ -54,7 +57,8 @@ export const mapSqlError =
 
 const eventColumns = `id, slug, name, venue, time_zone, starts_on::text AS starts_on, ends_on::text AS ends_on,
   phase, preferences_open_from, preferences_open_until, preference_count, assignment_count,
-  market_name, market_location, version, organization_id, archived_at, collect_names`;
+  market_name, market_location, version, organization_id, archived_at, collect_names,
+  market_capacity, solver_policy, rank_weights`;
 
 export const loadEvent = (sql: SqlClient.SqlClient, eventId: string, forUpdate = false) =>
   Effect.gen(function* () {

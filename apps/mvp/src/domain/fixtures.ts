@@ -23,7 +23,9 @@ export interface FixtureEvent {
   readonly rooms: ReadonlyArray<{ code: string; name: string; capacity: number }>;
   readonly slots: ReadonlyArray<FixtureSlot>;
   readonly topics: ReadonlyArray<{ code: string; title: string; description: string }>;
-  /** Manually planned sessions [topicCode, roomCode, slotCode, capacity]. */
+  /** How often each topic may be offered (default 1 = once). */
+  readonly maxOfferings?: number;
+  /** Manually planned sessions [topicCode, roomCode, slotCode, capacity] (pre-solver baseline only). */
   readonly sessions: ReadonlyArray<readonly [string, string, string, number]>;
 }
 
@@ -44,6 +46,14 @@ const topics = [
   ['LANDWIRTSCHAFT', 'Landwirtschaft und Ernährung', 'Höfe, Preise und regionale Lebensmittel.'],
   ['MEDIEN', 'Nachrichten und Desinformation', 'Wie Informationen entstehen und geprüft werden.'],
   ['BILDUNG', 'Schule der Zukunft', 'Lehrkräftemangel, Ganztag und Lernmittel.'],
+  ['SPORT', 'Sport und Vereine', 'Sportstätten, Ehrenamt und Förderung.'],
+  ['TIERSCHUTZ', 'Tierschutz', 'Haltung, Kontrollen und Verantwortung.'],
+  ['INTERNET', 'Netzpolitik', 'Plattformen, Datenschutz und digitale Rechte.'],
+  ['FRIEDEN', 'Frieden und Sicherheit', 'Bundeswehr, Bündnisse und Diplomatie.'],
+  ['GLEICH', 'Gleichberechtigung', 'Chancen, Löhne und Teilhabe.'],
+  ['WASSER', 'Wasser und Klimaanpassung', 'Hitze, Starkregen und Vorsorge vor Ort.'],
+  ['KOMMUNE', 'Wie eine Gemeinde entscheidet', 'Rat, Verwaltung und Bürgerbeteiligung.'],
+  ['WIRTSCHAFT', 'Wirtschaft in der Region', 'Betriebe, Fachkräfte und Strukturwandel.'],
 ] as const;
 
 const topicRows = (n: number) =>
@@ -124,8 +134,9 @@ export const otherEvent: FixtureEvent = {
 
 /**
  * Benchmark fixture: 6 fictional schools of uneven size (1,200 participants),
- * 16 topics, ordinary classrooms (24–32) plus an assembly hall and two larger
- * rooms, 3 rounds.
+ * 24 topics, ordinary classrooms (24–32) plus an assembly hall and two larger
+ * rooms, 3 rounds. Seating everyone twice needs 2,400 of the 2,610 seats in
+ * all rooms and rounds, so the benchmark is deliberately tight.
  */
 export const largeEvent: FixtureEvent = {
   slug: 'benchmark-forum-1200',
@@ -133,11 +144,16 @@ export const largeEvent: FixtureEvent = {
   venue: 'Synthetisches Veranstaltungszentrum (Demo)',
   timeZone: 'Europe/Berlin',
   date: '2027-03-12',
-  schools: [260, 230, 210, 190, 170, 140].map((size, i) => ({
-    code: `SYN${i + 1}`,
-    name: `Synthetische Schule ${i + 1}`,
-    size,
-  })),
+  schools: (
+    [
+      ['AHOR', 'Ahorn', 260],
+      ['BIRK', 'Birke', 230],
+      ['EICH', 'Eiche', 210],
+      ['LIND', 'Linde', 190],
+      ['ULME', 'Ulme', 170],
+      ['WEID', 'Weide', 140],
+    ] as const
+  ).map(([code, tree, size]) => ({ code, name: `Schule ${tree} (synthetisch)`, size })),
   rooms: [
     { code: 'AULA', name: 'Aula', capacity: 150 },
     { code: 'H1', name: 'Halle 1', capacity: 80 },
@@ -149,8 +165,10 @@ export const largeEvent: FixtureEvent = {
     })),
   ],
   slots,
-  topics: topicRows(16),
-  // Manual plan (pre-solver): every room in every round, topics rotated.
+  topics: topicRows(24),
+  // 1,200 people need ~2,400 seats: topics may run up to 3 times (organizer opt-in).
+  maxOfferings: 3,
+  // Manual plan (pre-solver baseline): every room in every round, topics rotated.
   sessions: slots.flatMap((slot, s) =>
     [
       'AULA',
@@ -158,7 +176,7 @@ export const largeEvent: FixtureEvent = {
       'H2',
       ...Array.from({ length: 20 }, (_, i) => `R${String(i + 1).padStart(2, '0')}`),
     ].map((room, r) => {
-      const topic = topics[(r + s * 5) % 16]?.[0] ?? 'KLIMA';
+      const topic = topics[(r + s * 5) % 24]?.[0] ?? 'KLIMA';
       const capacity =
         room === 'AULA'
           ? 150

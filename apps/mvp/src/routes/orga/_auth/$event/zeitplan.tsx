@@ -90,8 +90,8 @@ function Schedule() {
         onDelete={(r) => del({ data: { eventId: s.event.id, id: r.id, entity: 'slot' } })}
       />
       <Panel
-        title="Plätze je Zeitfenster"
-        description={`Jede Person braucht ${s.event.assignmentCount} Plätze über alle Zeitfenster; die übrigen Runden verbringt sie auf dem Markt.`}
+        title="Raumkapazität je Zeitfenster"
+        description={`Jede Person hat ${s.event.assignmentCount} Gespräche; in den übrigen Runden besucht sie den Markt. Der Plan wird nach der Wunschabgabe unter „Zuteilung“ berechnet.`}
       >
         <div className="overflow-x-auto">
           <table className="fk-table">
@@ -99,7 +99,7 @@ function Schedule() {
               <tr>
                 <th scope="col">Zeitfenster</th>
                 <th scope="col" className="num">
-                  Sitzungen
+                  Verfügbare Räume
                 </th>
                 <th scope="col" className="num">
                   Plätze
@@ -111,12 +111,12 @@ function Schedule() {
             </thead>
             <tbody>
               {s.slots.map((slot) => {
-                const inSlot = s.sessions.filter((x) => x.slotId === slot.id);
+                const rooms = s.rooms.filter((r) => !r.unavailableSlotIds.includes(slot.id));
                 return (
                   <tr key={slot.id}>
                     <td>{slotLabel(slot.id)}</td>
-                    <td className="num">{inSlot.length}</td>
-                    <td className="num">{inSlot.reduce((a, x) => a + x.capacity, 0)}</td>
+                    <td className="num">{rooms.length}</td>
+                    <td className="num">{rooms.reduce((a, x) => a + x.capacity, 0)}</td>
                     <td className="num">{participants}</td>
                   </tr>
                 );
@@ -126,11 +126,12 @@ function Schedule() {
         </div>
       </Panel>
       <EntityEditor
-        title="Gesprächsrunden"
-        description="Eine Gesprächsrunde verbindet Thema, Raum und Zeitfenster. Ein Raum ist pro Zeitfenster nur einmal belegbar; die Plätze dürfen die Raumkapazität nicht überschreiten."
+        title="Feste Vorgaben (optional)"
+        description="Nur nötig, wenn ein Thema zwingend in einem bestimmten Raum und Zeitfenster stattfinden muss (z. B. Gast nur vormittags). Alles andere plant die Zuteilung nach der Wunschabgabe."
         rows={sessionRows}
         rowLabel={(r) => `${r.topic} in ${r.room?.name ?? '?'}`}
-        addLabel="Gesprächsrunde hinzufügen"
+        addLabel="Vorgabe hinzufügen"
+        empty="Keine festen Vorgaben – der Plan entsteht vollständig nach der Wunschabgabe."
         editable={editable}
         lockedReason={s.event.archived ? undefined : LOCKED}
         columns={[

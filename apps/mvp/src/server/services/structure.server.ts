@@ -52,6 +52,9 @@ export interface EventDto {
   readonly organizationId: string;
   readonly archived: boolean;
   readonly collectNames: boolean;
+  readonly marketCapacity: number | null;
+  readonly solverPolicy: 'lexicographic' | 'weighted';
+  readonly rankWeights: ReadonlyArray<number>;
 }
 
 export interface SchoolDto {
@@ -66,6 +69,7 @@ export interface RoomDto {
   readonly code: string;
   readonly name: string;
   readonly capacity: number;
+  readonly unavailableSlotIds: ReadonlyArray<string>;
 }
 export interface SlotDto {
   readonly id: string;
@@ -79,6 +83,7 @@ export interface TopicDto {
   readonly code: string;
   readonly title: string;
   readonly description: string;
+  readonly maxOfferings: number;
 }
 export interface SessionDto {
   readonly id: string;
@@ -143,6 +148,9 @@ export function toEventDto(row: EventRow): EventDto {
     organizationId: row.organizationId,
     archived: row.archivedAt !== null,
     collectNames: row.collectNames,
+    marketCapacity: row.marketCapacity,
+    solverPolicy: row.solverPolicy,
+    rankWeights: row.rankWeights,
   };
 }
 
@@ -257,9 +265,12 @@ export class EventService extends Context.Service<
                 (SELECT count(*)::int FROM mvp.preference_submission ps JOIN mvp.participant p ON p.id = ps.participant_id
                   WHERE p.school_id = s.id) AS submission_count
                 FROM mvp.school s WHERE s.event_id = ${eventId} ORDER BY s.name`,
-              sql<RoomDto>`SELECT id, code, name, capacity FROM mvp.room WHERE event_id = ${eventId} ORDER BY code`,
+              sql<RoomDto>`SELECT r.id, r.code, r.name, r.capacity,
+                coalesce((SELECT array_agg(u.slot_id::text ORDER BY u.slot_id) FROM mvp.room_unavailability u
+                  WHERE u.room_id = r.id), '{}') AS unavailable_slot_ids
+                FROM mvp.room r WHERE r.event_id = ${eventId} ORDER BY r.code`,
               loadSlots(eventId),
-              sql<TopicDto>`SELECT id, code, title, description FROM mvp.topic WHERE event_id = ${eventId} ORDER BY code`,
+              sql<TopicDto>`SELECT id, code, title, description, max_offerings FROM mvp.topic WHERE event_id = ${eventId} ORDER BY code`,
               sql<SessionDto>`SELECT x.id, x.topic_id, x.room_id, x.slot_id, x.capacity FROM mvp.session x
                 JOIN mvp.time_slot s ON s.id = x.slot_id JOIN mvp.room r ON r.id = x.room_id
                 WHERE x.event_id = ${eventId} ORDER BY s.starts_at, r.code`,
@@ -293,7 +304,9 @@ export class EventService extends Context.Service<
               (SELECT count(*)::int FROM mvp.time_slot WHERE event_id = ${eventId}) AS slots,
               (SELECT count(*)::int FROM mvp.topic WHERE event_id = ${eventId}) AS topics,
               (SELECT count(*)::int FROM mvp.session WHERE event_id = ${eventId}) AS sessions,
-              (SELECT coalesce(sum(capacity), 0)::int FROM mvp.session WHERE event_id = ${eventId}) AS seats,
+              (SELECT coalesce(sum(r.capacity), 0)::int FROM mvp.room r CROSS JOIN mvp.time_slot s
+                WHERE r.event_id = ${eventId} AND s.event_id = ${eventId} AND NOT EXISTS (
+                  SELECT 1 FROM mvp.room_unavailability u WHERE u.room_id = r.id AND u.slot_id = s.id)) AS seats,
               (SELECT count(*)::int FROM mvp.preference_submission WHERE event_id = ${eventId} AND revision > 0) AS submissions,
               (SELECT count(*)::int FROM mvp.invitation WHERE event_id = ${eventId} AND kind = 'participant'
                 AND revoked_at IS NULL AND expires_at > now()) AS active_invitations,
@@ -365,7 +378,8 @@ export class EventService extends Context.Service<
             preferences_open_from = ${from}, preferences_open_until = ${until},
             preference_count = ${input.preferenceCount}, assignment_count = ${input.assignmentCount},
             market_name = ${input.marketName}, market_location = ${input.marketLocation},
-            collect_names = ${input.collectNames},
+            collect_names = ${input.collectNames}, market_capacity = ${input.marketCapacity},
+            solver_policy = ${input.solverPolicy}, rank_weights = ${`{${input.rankWeights.join(',')}}`}::int[],
             version = version + 1, updated_at = now() WHERE id = ${actor.eventId}`;
           if (event.collectNames && !input.collectNames) {
             // Turning name collection off deletes names already stored (data minimization).
@@ -403,8 +417,19 @@ export class EventService extends Context.Service<
                 ),
               );
             }
-            if (c.sessions === 0 || c.participants === 0) {
-              return yield* Effect.fail(fail.invalid('Lege zuerst Sitzungen und Teilnehmende an.'));
+            // Discussions are planned after voting; before that only the basics are needed.
+            const basics = yield* sql<{ rooms: number; slots: number }>`SELECT
+              (SELECT count(*)::int FROM mvp.room WHERE event_id = ${actor.eventId}) AS rooms,
+              (SELECT count(*)::int FROM mvp.time_slot WHERE event_id = ${actor.eventId}) AS slots`;
+            if (c.participants === 0 || (basics[0]?.rooms ?? 0) === 0) {
+              return yield* Effect.fail(fail.invalid('Lege zuerst Räume und Teilnehmende an.'));
+            }
+            if ((basics[0]?.slots ?? 0) < event.assignmentCount) {
+              return yield* Effect.fail(
+                fail.invalid(
+                  `Für ${event.assignmentCount} Gespräche je Person werden mindestens ${event.assignmentCount} Zeitfenster benötigt.`,
+                ),
+              );
             }
           }
           if (event.phase === 'allocation_published' && input.to === 'allocation_draft') {
@@ -467,9 +492,20 @@ export class EventService extends Context.Service<
             }
             yield* sql`UPDATE mvp.room SET code = ${input.code}, name = ${input.name}, capacity = ${input.capacity}
               WHERE id = ${input.id} AND event_id = ${actor.eventId}`;
-          } else {
-            yield* sql`INSERT INTO mvp.room (event_id, code, name, capacity)
-              VALUES (${actor.eventId}, ${input.code}, ${input.name}, ${input.capacity})`;
+          }
+          const roomId =
+            input.id ??
+            (yield* sql<{ id: string }>`INSERT INTO mvp.room (event_id, code, name, capacity)
+              VALUES (${actor.eventId}, ${input.code}, ${input.name}, ${input.capacity}) RETURNING id`)[0]
+              ?.id ??
+            '';
+          for (const slotId of input.unavailableSlotIds) {
+            yield* requireOwnRow('time_slot', actor.eventId, slotId);
+          }
+          yield* sql`DELETE FROM mvp.room_unavailability WHERE room_id = ${roomId}`;
+          for (const slotId of new Set(input.unavailableSlotIds)) {
+            yield* sql`INSERT INTO mvp.room_unavailability (event_id, room_id, slot_id)
+              VALUES (${actor.eventId}, ${roomId}, ${slotId})`;
           }
         }).pipe(sql.withTransaction, mapSqlError());
 
@@ -512,11 +548,12 @@ export class EventService extends Context.Service<
             );
           }
           if (input.id) {
-            yield* sql`UPDATE mvp.topic SET code = ${input.code}, title = ${input.title}, description = ${input.description}
+            yield* sql`UPDATE mvp.topic SET code = ${input.code}, title = ${input.title}, description = ${input.description},
+              max_offerings = ${input.maxOfferings}
               WHERE id = ${input.id} AND event_id = ${actor.eventId}`;
           } else {
-            yield* sql`INSERT INTO mvp.topic (event_id, code, title, description)
-              VALUES (${actor.eventId}, ${input.code}, ${input.title}, ${input.description})`;
+            yield* sql`INSERT INTO mvp.topic (event_id, code, title, description, max_offerings)
+              VALUES (${actor.eventId}, ${input.code}, ${input.title}, ${input.description}, ${input.maxOfferings})`;
           }
         }).pipe(sql.withTransaction, mapSqlError());
 
@@ -582,19 +619,6 @@ export class EventService extends Context.Service<
           yield* lockEditable(actor.eventId);
           const table = tables[input.entity];
           yield* requireOwnRow(table, actor.eventId, input.id);
-          if (input.entity === 'session') {
-            // Draft allocation runs referencing this session are discarded explicitly.
-            const used = yield* sql<{
-              n: number;
-            }>`SELECT count(*)::int AS n FROM mvp.assignment WHERE session_id = ${input.id}`;
-            if ((used[0]?.n ?? 0) > 0) {
-              return yield* Effect.fail(
-                fail.conflict(
-                  'Diese Sitzung ist in einem Zuteilungsentwurf enthalten. Lösche zuerst den Entwurf.',
-                ),
-              );
-            }
-          }
           yield* sql`DELETE FROM ${sql(`mvp.${table}`)} WHERE id = ${input.id} AND event_id = ${actor.eventId}`;
           yield* audit(sql, actor.eventId, `user:${actor.userId}`, `${input.entity}.deleted`);
         }).pipe(

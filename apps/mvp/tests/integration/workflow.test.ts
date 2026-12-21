@@ -1,7 +1,6 @@
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
 import { Effect } from 'effect';
 import * as SqlClient from 'effect/sql/SqlClient';
-import { validateAllocation } from '../../src/domain/allocation';
 import { groupCode } from '../../src/domain/codes';
 import { rosterTemplate } from '../../src/domain/csv';
 import { smallEvent } from '../../src/domain/fixtures';
@@ -406,7 +405,19 @@ describe('phases, allocation and publication', () => {
       rt,
       AllocationService.use((s) => s.detail(a.eventId, again.runId)),
     );
-    expect(d1.metrics).toEqual(d2.metrics); // reproducible
+    // Reproducible: same plan (topic, room, round, load) and the same metrics.
+    // Session ids are fresh per run, so they are compared by content.
+    const shape = (d: typeof d1) =>
+      d.sessions.map((x) => `${x.topicId}|${x.roomId}|${x.slotId}|${x.assigned}`).sort();
+    const metricsWithoutIds = (d: typeof d1) => ({
+      ...d.metrics,
+      sessions: d.metrics.sessions.map(({ sessionId: _, ...rest }) => rest),
+    });
+    expect(shape(d1)).toEqual(shape(d2));
+    expect(metricsWithoutIds(d1)).toEqual(metricsWithoutIds(d2));
+    // Planned after voting: every topic is offered at most its limit (default once).
+    for (const t of d1.topics) expect(t.offered).toBeLessThanOrEqual(t.maxOfferings);
+    expect(d1.summary?.feasibility).toBe('complete');
     expect(d1.violations).toBe(0);
     expect(d1.metrics.conflicts).toBe(0);
     expect(d1.metrics.complete.count).toBe(d1.metrics.participants);
@@ -462,12 +473,7 @@ describe('phases, allocation and publication', () => {
       rt,
       AllocationService.use((s) => s.detail(a.eventId, runId)),
     );
-    const input = await run(
-      rt,
-      AllocationService.use((s) => s.loadInput(a.eventId, 'x')),
-    );
     expect(after.violations).toBe(0);
-    expect(validateAllocation(input.input, [])).toEqual([]);
 
     await run(
       rt,
