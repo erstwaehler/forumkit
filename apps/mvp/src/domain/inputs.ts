@@ -78,6 +78,14 @@ export const UpdateEventInput = Schema.Struct({
   marketName: Text(80),
   marketLocation: Text(120, 0),
   collectNames: Schema.Boolean,
+  /** Optional limit of people at the market per round (soft, reported). */
+  marketCapacity: Schema.NullOr(
+    Schema.Int.pipe(Schema.check(Schema.isBetween({ minimum: 1, maximum: 100_000 }))),
+  ),
+  solverPolicy: Schema.Literals(['lexicographic', 'weighted'] as const),
+  rankWeights: Schema.Array(
+    Schema.Int.pipe(Schema.check(Schema.isBetween({ minimum: 0, maximum: 1000 }))),
+  ).pipe(Schema.check(Schema.isMaxLength(6))),
 });
 
 export const PhaseInput = Schema.Struct({
@@ -100,6 +108,8 @@ export const RoomInput = Schema.Struct({
   code: Code,
   name: Text(80),
   capacity: Capacity,
+  /** Rounds in which the room cannot be used. */
+  unavailableSlotIds: Schema.Array(Uuid).pipe(Schema.check(Schema.isMaxLength(50))),
 });
 
 export const SlotInput = Schema.Struct({
@@ -118,6 +128,8 @@ export const TopicInput = Schema.Struct({
   code: Code,
   title: Text(120),
   description: Text(600, 0),
+  /** How often the topic may be offered (1 = once per event). */
+  maxOfferings: Schema.Int.pipe(Schema.check(Schema.isBetween({ minimum: 1, maximum: 10 }))),
 });
 
 export const SessionInput = Schema.Struct({
@@ -202,6 +214,23 @@ export const MoveInput = Schema.Struct({
   slotId: Uuid,
   /** Target session in that slot, or null to clear the slot. */
   sessionId: Schema.NullOr(Uuid),
+});
+
+export const PlanEditInput = Schema.Struct({
+  eventId: Uuid,
+  runId: Uuid,
+  revision: Version,
+  edit: Schema.Union([
+    Schema.Struct({
+      op: Schema.Literal('update'),
+      sessionId: Uuid,
+      topicId: Uuid,
+      roomId: Uuid,
+      slotId: Uuid,
+    }),
+    Schema.Struct({ op: Schema.Literal('add'), topicId: Uuid, roomId: Uuid, slotId: Uuid }),
+    Schema.Struct({ op: Schema.Literal('remove'), sessionId: Uuid }),
+  ]),
 });
 
 export const ScanInput = Schema.Struct({

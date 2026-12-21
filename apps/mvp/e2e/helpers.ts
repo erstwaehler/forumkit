@@ -68,13 +68,27 @@ export async function open(page: Page, path: string) {
   await page.locator('html[data-hydrated="true"]').waitFor({ state: 'attached', timeout: 30_000 });
 }
 
-/** Signs in an organizer and waits for the event list. */
+/**
+ * Signs in an organizer and waits for the event list. The suite signs in more
+ * often than Better Auth's real limit (8 per minute) allows; when the limit
+ * answers, wait for the window to pass and retry instead of weakening it.
+ */
 export async function login(page: Page, who: { email: string; password: string }) {
-  await open(page, '/orga/anmelden');
-  await page.getByLabel('E-Mail-Adresse').fill(who.email);
-  await page.getByLabel('Passwort').fill(who.password);
-  await page.getByRole('button', { name: 'Anmelden' }).click();
-  await page.getByRole('heading', { level: 1, name: 'Veranstaltungen' }).waitFor();
+  for (let attempt = 0; attempt < 2; attempt++) {
+    await open(page, '/orga/anmelden');
+    await page.getByLabel('E-Mail-Adresse').fill(who.email);
+    await page.getByLabel('Passwort').fill(who.password);
+    await page.getByRole('button', { name: 'Anmelden' }).click();
+    const heading = page.getByRole('heading', { level: 1, name: 'Veranstaltungen' });
+    const limited = page.getByText('Zu viele Anmeldeversuche');
+    const outcome = await Promise.race([
+      heading.waitFor().then(() => 'ok' as const),
+      limited.waitFor().then(() => 'limited' as const),
+    ]);
+    if (outcome === 'ok') return;
+    await page.waitForTimeout(61_000);
+  }
+  throw new Error('sign-in still rate limited');
 }
 
 /** Picks an option in an accessible custom select (Radix Select). */

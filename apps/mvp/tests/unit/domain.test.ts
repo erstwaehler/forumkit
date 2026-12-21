@@ -8,7 +8,7 @@ import {
   TICKET_LENGTH,
 } from '../../src/domain/codes';
 import { csvCell, parseCsv, rosterTemplate, toCsv, validateRoster } from '../../src/domain/csv';
-import { otherEvent, smallEvent } from '../../src/domain/fixtures';
+import { largeEvent, otherEvent, smallEvent } from '../../src/domain/fixtures';
 import { schoolCode, slugify } from '../../src/domain/naming';
 import { canTransition, PHASES, scheduleVisible, structureEditable } from '../../src/domain/phases';
 import { isValidTimeZone, localParts, zonedToUtc } from '../../src/domain/time';
@@ -182,7 +182,7 @@ describe('naming', () => {
     expect(schoolCode('Gymnasium')).toBe('GYMN');
     expect(schoolCode('Gymnasium Athenaeum', ['ATHE'])).toBe('ATHE2');
     expect(schoolCode('Gymnasium Athenaeum', ['athe', 'ATHE2'])).toBe('ATHE3');
-    for (const school of [...smallEvent.schools, ...otherEvent.schools]) {
+    for (const school of [...smallEvent.schools, ...otherEvent.schools, ...largeEvent.schools]) {
       expect(schoolCode(school.name)).toBe(school.code);
     }
     for (const name of ['', '!!!', 'Ä', 'Gymnasium Straße der Einheit 12345678901234567890']) {

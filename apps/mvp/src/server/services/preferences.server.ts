@@ -193,9 +193,13 @@ export class PreferenceService extends Context.Service<
             (SELECT count(*)::int FROM mvp.participant WHERE event_id = ${eventId}) AS participants,
             (SELECT count(*)::int FROM mvp.preference_submission WHERE event_id = ${eventId} AND revision > 0) AS submitted`)[0];
           const topics = yield* sql<{ id: string; code: string; title: string; seats: number }>`
-            SELECT t.id, t.code, t.title, coalesce(sum(x.capacity), 0)::int AS seats
-            FROM mvp.topic t LEFT JOIN mvp.session x ON x.topic_id = t.id
-            WHERE t.event_id = ${eventId} GROUP BY t.id ORDER BY t.code`;
+            SELECT t.id, t.code, t.title, coalesce((
+              -- Seats in the newest plan (published first); 0 before the first plan.
+              SELECT sum(x.capacity) FROM mvp.run_session x WHERE x.topic_id = t.id AND x.run_id = (
+                SELECT r.id FROM mvp.allocation_run r WHERE r.event_id = ${eventId}
+                ORDER BY (r.status = 'published') DESC, r.version DESC LIMIT 1)
+            ), 0)::int AS seats
+            FROM mvp.topic t WHERE t.event_id = ${eventId} ORDER BY t.code`;
           const counts = yield* sql<{ topicId: string; rank: number; n: number }>`
             SELECT topic_id, rank, count(*)::int AS n FROM mvp.preference_choice
             WHERE event_id = ${eventId} GROUP BY topic_id, rank`;

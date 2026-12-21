@@ -32,14 +32,18 @@ Server functions depend only on service interfaces (`MembershipService`,
    MVP at the Identity service's session check (HTTP) instead of the local
    `auth` schema; keep participant/scanner invitation sessions until school
    OIDC exists. Migrate users by re-invitation rather than copying password hashes.
-3. **Allocation adapter.** `AllocationService.loadInput` already produces a
-   pseudonymous input (opaque UUIDs, ranked topic ids, slot intervals,
-   capacities, blocked slots, assignment count, seed). Map it to
-   `forumkit.solver.v1` once the solver contract covers these fields; today's
-   minimal Protobuf messages do **not** (no slot intervals, blocked slots,
-   per-session capacity or diagnostics), so new fields need a reviewed,
-   additive proto change. Keep `validateAllocation` on the BFF side as an
-   independent check of solver output.
+3. **Solver adapter.** `AllocationService.loadPlanInput` already produces a
+   pseudonymous planning input (opaque UUIDs: rounds with intervals, rooms
+   with capacity and unavailable rounds, topics with repeat limits, fixed
+   offerings, ranked topic ids per participant, discussions per person,
+   policy, seed). The output is a plan (topic → room → round) plus
+   assignments. Map both to `forumkit.solver.v1` once the solver contract
+   covers them; today's minimal Protobuf messages do **not** (no rooms,
+   availability, repeat limits, fixed offerings, policy, bounds or
+   diagnostics), so this needs a reviewed, additive proto change. Keep
+   `validatePlan` and `validateAllocation` on the BFF side as independent
+   checks of solver output. The MVP's `run_session` table is a persistence
+   detail, not a proposal for the Core schema.
 4. **Core adapter per aggregate.** Event structure, roster, preferences,
    allocation runs and admission become Core RPCs one aggregate at a time.
    Suggested order: structure (read-mostly), preferences, allocation runs,

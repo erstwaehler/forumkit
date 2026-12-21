@@ -161,7 +161,7 @@ export class AdmissionService extends Context.Service<
             SELECT s.starts_at, s.ends_at, s.label AS slot_label, t.title, r.name AS location
             FROM mvp.allocation_run run
             JOIN mvp.assignment a ON a.run_id = run.id
-            JOIN mvp.session x ON x.id = a.session_id
+            JOIN mvp.run_session x ON x.run_id = a.run_id AND x.id = a.session_id
             JOIN mvp.time_slot s ON s.id = x.slot_id JOIN mvp.topic t ON t.id = x.topic_id
             JOIN mvp.room r ON r.id = x.room_id
             WHERE run.event_id = ${eventId} AND run.status = 'published' AND a.participant_id = ${participantId}`;
@@ -265,7 +265,7 @@ export class AdmissionService extends Context.Service<
 
       const firstRoom = (eventId: string, participantId: string) =>
         sql<{ room: string }>`SELECT r.name AS room FROM mvp.allocation_run run
-          JOIN mvp.assignment a ON a.run_id = run.id JOIN mvp.session x ON x.id = a.session_id
+          JOIN mvp.assignment a ON a.run_id = run.id JOIN mvp.run_session x ON x.run_id = a.run_id AND x.id = a.session_id
           JOIN mvp.room r ON r.id = x.room_id JOIN mvp.time_slot s ON s.id = x.slot_id
           WHERE run.event_id = ${eventId} AND run.status = 'published' AND a.participant_id = ${participantId}
           ORDER BY s.starts_at LIMIT 1`.pipe(Effect.map((rows) => rows[0]?.room ?? null));

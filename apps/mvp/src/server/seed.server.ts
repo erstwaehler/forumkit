@@ -163,6 +163,9 @@ export const seedFixture = (options: SeedOptions) =>
       marketName: 'Politischer Markt',
       marketLocation: 'Foyer und Schulhof (Demo)',
       collectNames: options.collectNames ?? false,
+      marketCapacity: null,
+      solverPolicy: 'lexicographic',
+      rankWeights: [10, 6, 3, 2, 1, 1],
     });
 
     for (const slot of fixture.slots) {
@@ -177,15 +180,22 @@ export const seedFixture = (options: SeedOptions) =>
       });
     }
     for (const room of fixture.rooms) {
-      yield* events.saveRoom(actor, { eventId: event.id, id: null, ...room });
+      yield* events.saveRoom(actor, {
+        eventId: event.id,
+        id: null,
+        ...room,
+        unavailableSlotIds: [],
+      });
     }
     for (const topic of fixture.topics) {
-      yield* events.saveTopic(actor, { eventId: event.id, id: null, ...topic });
+      // Discussions are not planned here: that happens after voting (joint planner).
+      yield* events.saveTopic(actor, {
+        eventId: event.id,
+        id: null,
+        ...topic,
+        maxOfferings: fixture.maxOfferings ?? 1,
+      });
     }
-    const structure = yield* events.structure(event.id);
-    const slotId = new Map(structure.slots.map((s) => [s.code, s.id]));
-    const roomId = new Map(structure.rooms.map((r) => [r.code, r.id]));
-    const topicId = new Map(structure.topics.map((t) => [t.code, t.id]));
     for (const school of fixture.schools) {
       yield* events.saveSchool(actor, {
         eventId: event.id,
@@ -193,16 +203,6 @@ export const seedFixture = (options: SeedOptions) =>
         // Generated from the name, like in the UI (fixture codes document the result).
         code: '',
         name: school.name,
-      });
-    }
-    for (const [topic, room, slot, capacity] of fixture.sessions) {
-      yield* events.saveSession(actor, {
-        eventId: event.id,
-        id: null,
-        topicId: topicId.get(topic) ?? '',
-        roomId: roomId.get(room) ?? '',
-        slotId: slotId.get(slot) ?? '',
-        capacity,
       });
     }
     const generated = (yield* events.structure(event.id)).schools;

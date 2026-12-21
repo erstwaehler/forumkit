@@ -38,13 +38,18 @@ function EventList() {
       <header className="border-b border-rule bg-surface">
         <div className="mx-auto flex max-w-5xl flex-wrap items-center justify-between gap-3 px-4 py-3">
           <span className="font-semibold text-forest">ForumKit Orga</span>
-          <div className="flex flex-1 items-center justify-end gap-2">
-            <div className="w-full max-w-60">
+          <div className="flex min-w-0 flex-1 items-center justify-end gap-2">
+            <div className="min-w-0 max-w-60 flex-1">
               <CommandPalette commands={commands} />
             </div>
-            <Button variant="ghost" size="sm" onClick={() => void signOut()}>
+            <Button
+              variant="ghost"
+              size="icon"
+              aria-label="Abmelden"
+              title="Abmelden"
+              onClick={() => void signOut()}
+            >
               <LogOut className="size-4" aria-hidden="true" />
-              Abmelden
             </Button>
           </div>
         </div>

@@ -33,20 +33,30 @@ function Rooms() {
           { header: 'Kürzel', cell: (r) => r.code, secondary: true },
           { header: 'Kapazität', cell: (r) => r.capacity, numeric: true },
           {
-            header: 'Runden',
-            cell: (r) => s.sessions.filter((x) => x.roomId === r.id).length,
-            numeric: true,
+            header: 'Verfügbar',
+            cell: (r) =>
+              r.unavailableSlotIds.length === 0
+                ? 'immer'
+                : `${s.slots.length - r.unavailableSlotIds.length} von ${s.slots.length} Runden`,
           },
         ]}
         fields={[
           { name: 'name', label: 'Name', maxLength: 80 },
           { name: 'code', label: 'Kürzel', hint: 'A–Z, 0–9, -', maxLength: 16, narrow: true },
           { name: 'capacity', label: 'Kapazität (Personen)', type: 'number' },
+          {
+            name: 'unavailable',
+            label: 'Nicht verfügbar in',
+            type: 'checkboxes',
+            hint: 'Der Raum wird in diesen Zeitfenstern nicht verplant.',
+            options: s.slots.map((x) => ({ value: x.id, label: x.label })),
+          },
         ]}
         toValues={(r) => ({
           code: r?.code ?? '',
           name: r?.name ?? '',
           capacity: r ? String(r.capacity) : '',
+          unavailable: (r?.unavailableSlotIds ?? []).join(','),
         })}
         onSave={(id, v) =>
           save({
@@ -56,6 +66,7 @@ function Rooms() {
               code: v['code']?.toUpperCase() ?? '',
               name: v['name'] ?? '',
               capacity: Number(v['capacity']),
+              unavailableSlotIds: (v['unavailable'] ?? '').split(',').filter(Boolean),
             },
           })
         }

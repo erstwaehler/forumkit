@@ -344,6 +344,9 @@ describe('schools and names', () => {
       assignmentCount: st.event.assignmentCount,
       marketName: st.event.marketName,
       marketLocation: st.event.marketLocation,
+      marketCapacity: st.event.marketCapacity,
+      solverPolicy: st.event.solverPolicy,
+      rankWeights: st.event.rankWeights,
     };
     const on = await run(
       rt,

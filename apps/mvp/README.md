@@ -73,7 +73,7 @@ The seed creates “Erstwählerforum Demo 2027” (organization “Demo-Netzwerk
 Erstwählerforen (fiktiv)”): 5 fictional schools of uneven size, 140
 participants (about 85% with deliberately uneven synthetic preferences,
 3 per school left open), 7 rooms (classrooms 24–32, a canteen for 60), 3
-rounds, 10 topics, 12 manually planned discussions, phase “Wünsche geöffnet”.
+rounds, 10 topics (each offered once by default), no discussions planned yet – they are planned after voting – and the phase “Wünsche geöffnet”.
 A second organization owns “Regionalforum Süd (Demo)”. Names are **not**
 collected (participants are identified by references such as `ATHE-0007`).
 
@@ -91,7 +91,11 @@ collected (participants are identified by references such as `ATHE-0007`).
    `demo-access.txt`. The token is removed from the address bar, the browser
    gets a session cookie and lands on the topic choice. Rank 3 distinct topics.
 4. **Organizer**: overview → “Wunschabgabe schließen”; **Zuteilung** → “Neue
-   Version berechnen”, review, “Veröffentlichen”; **Einlass** → “Einlass
+   Version berechnen”: the planner decides topic → room → round and
+   participant → discussion together. Review feasibility, 1st choices against
+   their upper bound, topic coverage, market groups per round and per-person
+   explanations; optionally change/add/remove a discussion (everyone is
+   re-planned and re-validated); “Veröffentlichen”; **Einlass** → “Einlass
    öffnen”; **Zugänge** → create a scanner link and an Info Point link.
 5. **Participant**: **Zeitplan** shows two discussions and the political
    market in the free round; **Pass** shows the QR code.
@@ -117,7 +121,7 @@ not configure. On a phone, use manual code entry or a desktop webcam.
 | `/orga/$event`                               | organizer   | Overview: metrics, next step, responses per school, topic demand        |
 | `/orga/$event/einstellungen`                 | organizer   | Event data, preference window, market, name collection                  |
 | `/orga/$event/schulen`, `/themen`, `/raeume` | organizer   | Structure CRUD in dialogs                                               |
-| `/orga/$event/zeitplan`                      | organizer   | Time slots and discussions (topic + room + slot)                        |
+| `/orga/$event/zeitplan`                      | organizer   | Time slots, room capacity per round, optional fixed offerings           |
 | `/orga/$event/teilnehmende`                  | organizer   | Roster, CSV import, personal links (new / block / bulk CSV)             |
 | `/orga/$event/zuteilung`                     | organizer   | Generate/review/move/publish versions, CSV exports                      |
 | `/orga/$event/einlass`                       | organizer   | Admission stats, manual admission, re-entry, block pass                 |
@@ -165,6 +169,12 @@ flows were added beyond the existing Better Auth sign-in.
   Point: 5). Single-use would be stricter but breaks “open on phone, then laptop”.
 - **SSO/OIDC providers** for organizers and schools: not chosen.
 - **Re-entry** stays an organizer action (Einlass page), not an Info Point one.
+- **Planner objective/policy**: completeness first, then lexicographic
+  1st/2nd/… choices (default) or weighted ranks (default weights 10/6/3/2/1/1);
+  set per event in Einstellungen. Final policy and weights are open.
+- **Topic repeats**: default 1 (each topic once per event); organizers raise
+  it per topic. A 1,200-person forum needs repeats (see benchmark case C).
+- **Market capacity**: optional per-round limit, reported (soft), not enforced.
 
 ## Architecture
 
@@ -224,36 +234,61 @@ never be silently invalidated; the explicit safe action is “Veröffentlichung
 zurückziehen”. Each draft run stores a fingerprint of its inputs; publishing
 a run whose inputs changed is rejected (“neu berechnen”).
 
-### Allocation (`domain/allocation.ts`, `greedy-serpentine-v1`)
+### Joint planning after voting (`domain/planner.ts`, `joint-plan-v1`)
 
-Sessions are scheduled manually; automated joint room/topic scheduling is
-deferred to the Rust solver.
+Before voting organizers only enter schools, topics (with an optional repeat
+limit), rooms (capacity, rounds in which they are unavailable) and rounds.
+No discussions are built by hand. After voting the planner decides **which
+topic runs in which room and round** and **which participant joins which
+discussion**, in one run. Optional _fixed offerings_ (Zeitplan → “Feste
+Vorgaben”) are kept as given.
 
-- **Hard constraints** (checked again by an independent `validateAllocation`
-  on generation, every manual move, and publication): session capacity; no two
-  sessions in time-overlapping slots; no topic twice; at most `assignmentCount`
-  sessions. The political market is visited in the remaining free round(s),
-  in mixed school groups (schools are not bound to a market slot).
-- **Soft objective**: better-ranked topics, after feasibility.
-- **Procedure**: participants are ordered by a seeded hash (`cyrb53(seed:id)`,
-  ties by id), so equal seed + equal data gives identical results regardless
-  of input order. (1) Serpentine rounds: each round every participant takes
-  their best still-available preferred topic; order reverses every round.
-  (2) Same-topic relocation: if a preferred session is full, move an occupant
-  to another session of the same topic they can attend (no one loses rank).
-  (3) Fill: remaining places with any distinct topic in a usable slot
-  (emptiest session first), relocating an occupant within the same slot if
-  that makes room. (4) Free upgrades: move a participant to a better-ranked
-  open session if that harms nobody.
-- **Infeasibility** is reported, never hidden: incomplete participants with a
-  reason (`not_enough_available_slots`, `not_enough_distinct_topics`,
-  `no_capacity_in_available_slots`, `capacity_exhausted`) plus diagnostics
-  (total/slot capacity shortfall, oversubscribed topics, participants without preferences).
-- **Limitations**: greedy with local repairs, no optimality proof; no
-  multi-step swap chains, so a feasible complete assignment can in rare tight
-  cases be missed (it is then reported as incomplete). Participants without
-  preferences are filled into free seats. Cohort rules (e.g. school-specific
-  topic restrictions) are not modelled.
+- **Hard constraints** (checked independently by `validatePlan` and
+  `validateAllocation` after planning, after every manual edit and before
+  publication): a room hosts at most one discussion per round and only in
+  rounds where it is available; a discussion never exceeds its room; a topic
+  is offered at most `max_offerings` times (default 1) and never twice in the
+  same round; fixed offerings are present; participants: capacity, no two
+  discussions at the same time, never the same topic twice, at most
+  `assignmentCount` discussions.
+- **Political market**: whoever has no discussion in a round visits the
+  market in that round, so market groups are mixed across schools by
+  construction (no school is bound to a market slot). The review shows group
+  size, number of schools and the largest school's share per round. An
+  optional per-round market limit is a _soft_ target: it steers the plan and
+  is reported, not enforced.
+- **Objective** (configurable, pending sign-off): first maximize complete
+  participation, then lexicographically 1st choices, 2nd, … (`lexicographic`,
+  default) or a weighted rank sum (`weighted`). Scores are compared on the
+  _real_ assignment, not on an estimate.
+- **Method** (bounded heuristic, deterministic; same input + seed = same
+  plan): (1) estimate seat demand per topic and co-preference conflicts from
+  the ranked wishes; (2) greedy plan: popular topics into fitting rooms,
+  co-demanded topics into different rounds, seats balanced over rounds;
+  (3) deterministic local search (move/swap/re-topic) on that proxy cost;
+  (4) assign participants with the tested `allocate` routine; two demand views
+  (steep and moderate) are tried and the better one under the policy kept;
+  (5) up to 8 refinement rounds for under-served 1st choices (bigger room,
+  room swap, other round, extra repeat), accepted only if the real score
+  improves.
+- **What is claimed**: no optimality in general. Reported upper bound on 1st
+  choices (each topic serves at most its 1st-choice demand and at most its
+  best possible seats); when the result reaches the bound – as in the
+  benchmark – the 1st-choice count is provably maximal, nothing more.
+  **Provably infeasible** (necessary conditions fail: too few rounds/topics,
+  too few seats in all rooms and rounds, or too few seats given the repeat
+  limits) is distinguished from **incomplete** (the heuristic found no complete
+  plan; one may still exist).
+- **Explanations**: per person and wish: met, or why not (topic not offered,
+  all offerings full, round already taken by a better wish, enough better
+  wishes met). Per topic: offerings/limit, seats, 1st choices served/demanded.
+- **Organizer edits** in a draft: change room/round/topic of a discussion, add
+  or remove one; the plan is validated, then everyone is re-planned
+  deterministically (individual moves in that draft are replaced). Single
+  moves of one person remain available.
+- **Compatibility**: `AllocationService.loadPlanInput` is pseudonymous solver
+  input (opaque ids only). The Rust solver can replace `plan()` behind the
+  same service; the validators stay on the BFF side (see `docs/migration.md`).
 
 Metrics (`domain/metrics.ts`) are computed from stored assignments and current
 preferences with explicit denominators: response rate (of all participants),
@@ -307,7 +342,9 @@ Schemas `auth` (Better Auth: `user`, `session`, `account`, `verification`) and
 | `staff_membership`                           | Better Auth user ↔ event, role `organizer`                                                                                       |
 | `school`                                     | name, short code generated from the name (editable)                                                                              |
 | `room`, `time_slot`, `topic`                 | event-scoped, unique codes                                                                                                       |
-| `session`                                    | topic + room + slot + capacity; `UNIQUE(room_id, slot_id)` plus overlap check in service                                         |
+| `topic.max_offerings`, `room_unavailability` | repeat limit per topic (default 1); rounds in which a room cannot be used                                                        |
+| `session`                                    | optional organizer-fixed offerings (topic + room + round) the planner must keep                                                  |
+| `run_session`                                | the plan of one allocation run: topic + room + round + seats, source solver/fixed/manual                                         |
 | `participant`                                | opaque `ref`, school, optional name (`display_label`, only if the event collects names). **No contact data.**                    |
 | `invitation`                                 | kind participant/scanner/infopoint, SHA-256 `code_hash`, 4-char hint, expiry, revocation, redemption limit                       |
 | `access_session`                             | participant/scanner/Info Point sessions, SHA-256 token hash, expiry, revocation                                                  |
@@ -357,27 +394,41 @@ Known limitations (demo):
 
 ## Tests and results
 
-| Command                    | What                                                                                                                                                                                                                                                                                                                                                                                                                                                                                | Result (2026-12-18, this machine) |
-| -------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------- |
-| `bun run test`             | 29 unit/property tests: allocation (300 generated instances), metrics, CSV, codes, phases, time zones, config guard                                                                                                                                                                                                                                                                                                                                                                 | 29 pass                           |
-| `bun run test:integration` | 25 DB tests on `forumkit_mvp_test`: organizations/events/team access, archive and delete, Info Point and scanner role separation, link scope and revocation, school codes, name deletion, event isolation, invitations, preference validation/idempotency/concurrency, CSV atomicity, phase transitions, stale & concurrent moves, publication guards, schedule/pass, concurrent duplicate scans, re-entry, revoked/invalid/wrong-event tickets, persistence across runtime restart | 25 pass                           |
-| `bun run e2e`              | Playwright (Chromium): full demo flow with separate organizer/participant/scanner/Info Point sessions via invitation links incl. real camera QR decoding via fake video, organization isolation, command palette, event create/archive/restore, mobile (390×844) and desktop (1280×900) checks on all pages, signup/cross-origin rejection                                                                                                                                          | 14 pass                           |
-| `bun run bench`            | 1,200-participant benchmark                                                                                                                                                                                                                                                                                                                                                                                                                                                         | see below                         |
-| `bun run typecheck`        | Vite build + `tsc --noEmit`                                                                                                                                                                                                                                                                                                                                                                                                                                                         | pass                              |
+| Command                    | What                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     | Result (2026-12-18, this machine) |
+| -------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------- |
+| `bun run test`             | 36 unit/property tests: joint planner (200 random instances: zero violations, determinism, fixed offerings, bounds; infeasibility; policies; explanations),: allocation (300 generated instances), metrics, CSV, codes, phases, time zones, config guard                                                                                                                                                                                                                                                 | 36 pass                           |
+| `bun run test:integration` | 25 DB tests on `forumkit_mvp_test`: organizations/events/team access, archive and delete, Info Point and scanner role separation, link scope and revocation, school codes, name deletion, event isolation, invitations, preference validation/idempotency/concurrency, CSV atomicity, phase transitions, stale & concurrent moves, publication guards, schedule/pass, concurrent duplicate scans, re-entry, revoked/invalid/wrong-event tickets, persistence across runtime restart                      | 25 pass                           |
+| `bun run e2e`              | Playwright (Chromium): second isolated event created in the UI → schools/topics/rooms/rounds → CSV → link → voting → joint plan → plan edit → publish → pass → scanner → Info Point; full demo flow with separate organizer/participant/scanner/Info Point sessions via invitation links incl. real camera QR decoding via fake video, organization isolation, command palette, event create/archive/restore, mobile (390×844) and desktop (1280×900) checks on all pages, signup/cross-origin rejection | 18 pass                           |
+| `bun run bench`            | 1,200-participant benchmark                                                                                                                                                                                                                                                                                                                                                                                                                                                                              | see below                         |
+| `bun run typecheck`        | Vite build + `tsc --noEmit`                                                                                                                                                                                                                                                                                                                                                                                                                                                                              | pass                              |
 
-Benchmark (`bun run bench`, Bun 1.4.4, local PostgreSQL 17, 1,200
-participants in 12 schools, 30 sessions in 3 slots, 2 rounds each, 92% with
-preferences):
+Benchmark (`bun run bench`, Bun 1.4.4, one laptop, local PostgreSQL 17;
+2026-12-21). Synthetic input: 1,200 participants in 6 fictional schools of
+uneven size (140–260), 23 rooms (20 classrooms of 24–32, two rooms of 80, one
+hall of 150; 2,610 seats per 3 rounds), 24 topics, 3 rounds, 2 discussions per
+person, 90% with 3 ranked wishes, strongly uneven popularity.
 
-- Algorithm only, 10 runs: median 31 ms (25–41 ms), heap delta 1.9 MiB, RSS 84 MiB;
-  0 violations, 1,200/1,200 complete; first choice 100% (1,121/1,121 who
-  submitted), second choice 60.3%, at least one choice 100%, seats 90.9%.
-- Database-backed `generate` (load, allocate, validate, persist 2,400 rows in
-  one transaction): 330 ms; review detail with metrics: 70 ms; seeding 1,200
-  participants with invitations and preferences: 1.6 s.
-- Limitations: synthetic preferences with mild popularity skew; single run on a
-  developer laptop; no concurrent-user load test (do not run load tests against
-  shared or public systems).
+| Case                                                  | Feasibility         | Complete    | 1st / 2nd / 3rd    | 1st-choice bound         | Unmet wish places* | Discussions | Seats used/offered | At market per round | Violations | Runtime (median of 5) |
+| ----------------------------------------------------- | ------------------- | ----------- | ------------------ | ------------------------ | ------------------ | ----------- | ------------------ | ------------------- | ---------- | --------------------- |
+| A repeats ≤ 3, lexicographic                          | complete            | 1,200/1,200 | 1,093 / 1,002 / 68 | 1,093 of 1,093 (reached) | 23                 | 66          | 2,400/2,528        | 419 / 377 / 404     | 0          | 1.24 s                |
+| B repeats ≤ 3, weighted 10/6/3                        | complete            | 1,200/1,200 | 1,093 / 1,002 / 68 | 1,093 (reached)          | 23                 | 66          | 2,400/2,528        | 419 / 377 / 404     | 0          | 1.24 s                |
+| C each topic once (default)                           | provably infeasible | 313/1,200   | 1,009 / 222 / 169  | 1,050                    | 786                | 24          | 1,404/1,404        | 732 each            | 0          | 1.98 s                |
+| D hall + large rooms unavailable                      | provably infeasible | 587/1,200   | 951 / 422 / 301    | 969                      | 512                | 60          | 1,680/1,680        | 640 each            | 0          | 2.85 s                |
+| E previous manual plan + allocate (no joint planning) | –                   | 1,200/1,200 | 1,080 / 582 / 306  | –                        | –                  | 69          | –                  | –                   | 0          | 29 ms                 |
+
+\* places that could have come from the person's wishes but did not (max. 2 per person with wishes).
+
+- Joint planning vs. the old manual plan (A vs. E): +13 1st choices, +420
+  2nd choices, −238 3rd choices, at ~1.2 s instead of 29 ms.
+- Policies: on this input both policies select the same plan; they differ on
+  other inputs (the weighted policy may trade a few 1st choices for more 2nd
+  choices).
+- Database-backed `generate` (load, plan, validate, persist 64 discussions and
+  2,400 assignments in one transaction): ~1.3 s, planner alone ~1.0 s; review
+  detail ~0.09 s; seeding 1,200 participants with links and wishes ~1.3 s.
+- These are **batch times of one planning run on one machine**, not a
+  measure of concurrent request capacity; no load test was run. Infeasible
+  inputs take longer (up to ~3 s) and skip the refinement step.
 
 ## Before real students use it
 

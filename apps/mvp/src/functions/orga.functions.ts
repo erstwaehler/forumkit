@@ -437,6 +437,21 @@ export const moveAssignment = createServerFn({ method: 'POST' })
     ),
   );
 
+/** Change, add or remove a discussion in a draft plan; participants are reassigned. */
+export const editPlan = createServerFn({ method: 'POST' })
+  .validator(typed<In<typeof I.PlanEditInput>>())
+  .handler(({ data }) =>
+    runAction(
+      Effect.gen(function* () {
+        const input = yield* decode(I.PlanEditInput, data);
+        const actor = yield* organizerFor(input.eventId);
+        return yield* AllocationService.use((s) =>
+          s.editPlan(actor, { runId: input.runId, revision: input.revision, edit: input.edit }),
+        );
+      }),
+    ),
+  );
+
 export const publishRun = createServerFn({ method: 'POST' })
   .validator(typed<In<typeof I.RunRevisionInput>>())
   .handler(({ data }) =>

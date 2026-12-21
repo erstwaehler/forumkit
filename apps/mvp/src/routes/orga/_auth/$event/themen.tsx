@@ -40,14 +40,20 @@ function Topics() {
           },
           { header: 'Kürzel', cell: (r) => r.code, secondary: true },
           {
-            header: 'Runden',
-            cell: (r) => s.sessions.filter((x) => x.topicId === r.id).length,
+            header: 'Max. ×',
+            cell: (r) => r.maxOfferings,
             numeric: true,
           },
         ]}
         fields={[
           { name: 'title', label: 'Titel', maxLength: 120 },
           { name: 'code', label: 'Kürzel', hint: 'A–Z, 0–9, -', maxLength: 16, narrow: true },
+          {
+            name: 'maxOfferings',
+            label: 'Höchstens angeboten',
+            type: 'number',
+            hint: '1 = einmal; mehr nur bei großer Nachfrage',
+          },
           {
             name: 'description',
             label: 'Kurzbeschreibung für Teilnehmende',
@@ -59,6 +65,7 @@ function Topics() {
           code: r?.code ?? '',
           title: r?.title ?? '',
           description: r?.description ?? '',
+          maxOfferings: r ? String(r.maxOfferings) : '1',
         })}
         onSave={(id, v) =>
           save({
@@ -68,6 +75,7 @@ function Topics() {
               code: v['code']?.toUpperCase() ?? '',
               title: v['title'] ?? '',
               description: v['description'] ?? '',
+              maxOfferings: Math.max(1, Math.min(10, Number(v['maxOfferings']) || 1)),
             },
           })
         }

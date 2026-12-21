@@ -1,6 +1,7 @@
 import { createFileRoute } from '@tanstack/react-router';
 import { useServerFn } from '@tanstack/react-start';
 import { type FormEvent, useState } from 'react';
+import { Choice } from '../../../../components/overlay';
 import { Button, Field, Input, Notice, PageHeader, Panel } from '../../../../components/ui';
 import { getStructure, updateEvent } from '../../../../functions/orga.functions';
 import { must, useAction } from '../../../../lib/actions';
@@ -20,6 +21,7 @@ function EventSettings() {
   const action = useAction();
   const [saved, setSaved] = useState(false);
   const [collectNames, setCollectNames] = useState(event.collectNames);
+  const [policy, setPolicy] = useState<'lexicographic' | 'weighted'>(event.solverPolicy);
   const draft = event.phase === 'draft';
   const readOnly = event.archived;
 
@@ -45,6 +47,12 @@ function EventSettings() {
           marketName: get('marketName'),
           marketLocation: get('marketLocation'),
           collectNames,
+          marketCapacity: get('marketCapacity') ? Number(get('marketCapacity')) : null,
+          solverPolicy: policy,
+          rankWeights:
+            policy === 'weighted'
+              ? [1, 2, 3, 4, 5, 6].map((i) => Math.max(0, Number(get(`w${i}`)) || 0))
+              : [...event.rankWeights],
         },
       }),
     );
@@ -169,6 +177,63 @@ function EventSettings() {
                 />
               )}
             </Field>
+          </fieldset>
+        </Panel>
+        <Panel
+          title="Planung der Zuteilung"
+          description="Vorschlag, noch nicht final abgestimmt. Vorrang hat immer, dass alle ihre Gespräche bekommen."
+        >
+          <fieldset disabled={readOnly} className="grid gap-4 md:grid-cols-2">
+            <Field label="Ziel">
+              {(p) => (
+                <Choice
+                  {...p}
+                  value={policy}
+                  onValueChange={(v) => setPolicy(v === 'weighted' ? 'weighted' : 'lexicographic')}
+                  options={[
+                    {
+                      value: 'lexicographic',
+                      label: 'Möglichst viele Erstwünsche, dann Zweitwünsche …',
+                    },
+                    { value: 'weighted', label: 'Gewichtete Summe der Wunschränge' },
+                  ]}
+                />
+              )}
+            </Field>
+            <Field
+              label="Höchstens auf dem Markt je Runde (optional)"
+              hint="Wird geprüft und gemeldet; leer = keine Grenze"
+            >
+              {(p) => (
+                <Input
+                  {...p}
+                  name="marketCapacity"
+                  type="number"
+                  min={1}
+                  defaultValue={event.marketCapacity ?? ''}
+                  required={false}
+                />
+              )}
+            </Field>
+            {policy === 'weighted' ? (
+              <fieldset className="grid grid-cols-3 gap-2 sm:grid-cols-6 md:col-span-2">
+                <legend className="mb-1 text-sm font-semibold">Gewichte je Wunschrang</legend>
+                {[1, 2, 3, 4, 5, 6].slice(0, event.preferenceCount).map((i) => (
+                  <Field key={i} label={`${i}. Wunsch`}>
+                    {(p) => (
+                      <Input
+                        {...p}
+                        name={`w${i}`}
+                        type="number"
+                        min={0}
+                        max={1000}
+                        defaultValue={event.rankWeights[i - 1] ?? 0}
+                      />
+                    )}
+                  </Field>
+                ))}
+              </fieldset>
+            ) : null}
           </fieldset>
         </Panel>
         <Panel
