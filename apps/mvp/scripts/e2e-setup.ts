@@ -7,12 +7,17 @@ import { chmod, mkdir, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { Effect } from 'effect';
 import * as SqlClient from 'effect/sql/SqlClient';
-import { smallEvent } from '../src/domain/fixtures';
+import { otherEvent, smallEvent } from '../src/domain/fixtures';
 import { createAuth } from '../src/server/auth.server';
 import { loadConfig, processEnv } from '../src/server/config.server';
 import { runMigrations } from '../src/server/db.server';
 import { makeAppLayer } from '../src/server/runtime.server';
-import { bootstrapOrganizer, seedFixture } from '../src/server/seed.server';
+import {
+  bootstrapOrganizer,
+  DEMO_ORGANIZATIONS,
+  ensureOrganization,
+  seedFixture,
+} from '../src/server/seed.server';
 
 const config = loadConfig({
   ...processEnv(),
@@ -34,15 +39,33 @@ await Effect.runPromise(
 
 const { auth, pool } = createAuth(config);
 const organizer = await bootstrapOrganizer(auth, 'e2e-orga@demo.invalid', { resetPassword: true });
+const other = await bootstrapOrganizer(auth, 'e2e-orga-sued@demo.invalid', {
+  resetPassword: true,
+  name: 'E2E Orga Süd',
+});
 await pool.end();
 
-const seeded = await Effect.runPromise(
-  seedFixture({
-    fixture: smallEvent,
-    organizerUserId: organizer.userId,
-    state: 'preferences_open',
-    responseRate: 0.85,
-    keepOpenPerSchool: 2,
+const { seeded, otherSeeded } = await Effect.runPromise(
+  Effect.gen(function* () {
+    const mainOrg = yield* ensureOrganization(DEMO_ORGANIZATIONS.main, organizer.userId);
+    const otherOrg = yield* ensureOrganization(DEMO_ORGANIZATIONS.other, other.userId);
+    const seeded = yield* seedFixture({
+      fixture: smallEvent,
+      organizerUserId: organizer.userId,
+      organizationId: mainOrg,
+      state: 'preferences_open',
+      responseRate: 0.85,
+      keepOpenPerSchool: 2,
+    });
+    const otherSeeded = yield* seedFixture({
+      fixture: otherEvent,
+      organizerUserId: other.userId,
+      organizationId: otherOrg,
+      state: 'draft',
+      responseRate: 0,
+      keepOpenPerSchool: 0,
+    });
+    return { seeded, otherSeeded };
   }).pipe(Effect.provide(makeAppLayer(config, 4))),
 );
 
@@ -53,7 +76,13 @@ await writeFile(
   file,
   JSON.stringify({
     organizer: { email: 'e2e-orga@demo.invalid', password: organizer.password },
+    otherOrganizer: { email: 'e2e-orga-sued@demo.invalid', password: other.password },
     eventId: seeded.eventId,
+    eventSlug: smallEvent.slug,
+    otherEventSlug: otherEvent.slug,
+    otherEventId: otherSeeded.eventId,
+    scannerCode: seeded.scannerCode,
+    infopointCode: seeded.infopointCode,
     participants: seeded.participantCodes.map((c) => ({
       ref: c.ref,
       code: c.code,

@@ -11,10 +11,34 @@ import { randomCode } from '../domain/codes';
 import { type FixtureEvent, syntheticPreferences } from '../domain/fixtures';
 import type { createAuth } from './auth.server';
 import { AccessService, type IssuedCode } from './services/access.server';
+import { MembershipService } from './services/membership.server';
 import { RosterService } from './services/roster.server';
 import { EventService, type OrganizerActor } from './services/structure.server';
 
 export const DEMO_ORGANIZER_EMAIL = 'orga@demo.invalid';
+/** Second organizer in a separate organization, to demonstrate isolation. */
+export const DEMO_OTHER_ORGANIZER_EMAIL = 'orga-sued@demo.invalid';
+
+export const DEMO_ORGANIZATIONS = {
+  main: { slug: 'demo-netzwerk', name: 'Demo-Netzwerk Erstwählerforen (fiktiv)' },
+  other: { slug: 'demo-regionalforum-sued', name: 'Regionalforum Süd e. V. (fiktiv)' },
+} as const;
+
+/** Creates the organization if needed and makes the user a member with `role`. */
+export const ensureOrganization = (
+  org: { readonly slug: string; readonly name: string },
+  userId: string,
+  role: 'owner' | 'member' = 'owner',
+) =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    const rows = yield* sql<{ id: string }>`INSERT INTO mvp.organization (slug, name)
+      VALUES (${org.slug}, ${org.name}) ON CONFLICT (slug) DO UPDATE SET name = excluded.name RETURNING id`;
+    const id = rows[0]?.id ?? '';
+    yield* sql`INSERT INTO mvp.org_membership (organization_id, user_id, role)
+      VALUES (${id}, ${userId}, ${role}) ON CONFLICT (organization_id, user_id) DO UPDATE SET role = excluded.role`;
+    return id;
+  });
 
 /** Creates (or resets the password of) a local organizer. Signup stays disabled. */
 export async function bootstrapOrganizer(
@@ -67,6 +91,9 @@ export async function bootstrapOrganizer(
 export interface SeedOptions {
   readonly fixture: FixtureEvent;
   readonly organizerUserId: string;
+  readonly organizationId: string;
+  /** Whether the event collects (synthetic) names; off by default. */
+  readonly collectNames?: boolean;
   /** Phase to leave the event in. */
   readonly state: 'draft' | 'preferences_open';
   /** Share of participants that get synthetic preferences (only for preferences_open). */
@@ -80,6 +107,7 @@ export interface SeedResult {
   readonly created: boolean;
   readonly participantCodes: ReadonlyArray<IssuedCode & { readonly submitted: boolean }>;
   readonly scannerCode: string | null;
+  readonly infopointCode: string | null;
 }
 
 export const seedFixture = (options: SeedOptions) =>
@@ -88,6 +116,7 @@ export const seedFixture = (options: SeedOptions) =>
     const events = yield* EventService;
     const roster = yield* RosterService;
     const access = yield* AccessService;
+    const membership = yield* MembershipService;
     const { fixture } = options;
 
     const found = (yield* sql<{
@@ -101,10 +130,12 @@ export const seedFixture = (options: SeedOptions) =>
         created: false,
         participantCodes: [],
         scannerCode: null,
+        infopointCode: null,
       } satisfies SeedResult;
     }
 
-    const event = yield* events.createEvent(options.organizerUserId, {
+    const created = yield* membership.createEvent(options.organizerUserId, {
+      organizationId: options.organizationId,
       name: fixture.name,
       slug: fixture.slug,
       timeZone: fixture.timeZone,
@@ -113,8 +144,10 @@ export const seedFixture = (options: SeedOptions) =>
     const actor: OrganizerActor = {
       kind: 'organizer',
       userId: options.organizerUserId,
-      eventId: event.id,
+      eventId: created.id,
+      role: created.role,
     };
+    const event = (yield* events.structure(created.id)).event;
     yield* events.updateEvent(actor, {
       eventId: event.id,
       version: event.version,
@@ -129,6 +162,7 @@ export const seedFixture = (options: SeedOptions) =>
       assignmentCount: 2,
       marketName: 'Politischer Markt',
       marketLocation: 'Foyer und Schulhof (Demo)',
+      collectNames: options.collectNames ?? false,
     });
 
     for (const slot of fixture.slots) {
@@ -156,9 +190,9 @@ export const seedFixture = (options: SeedOptions) =>
       yield* events.saveSchool(actor, {
         eventId: event.id,
         id: null,
-        code: school.code,
+        // Generated from the name, like in the UI (fixture codes document the result).
+        code: '',
         name: school.name,
-        marketSlotId: school.marketSlot ? (slotId.get(school.marketSlot) ?? null) : null,
       });
     }
     for (const [topic, room, slot, capacity] of fixture.sessions) {
@@ -171,9 +205,15 @@ export const seedFixture = (options: SeedOptions) =>
         capacity,
       });
     }
-    yield* roster.generate(actor, fixture.participantsPerSchool);
-    const codes = yield* access.issueParticipantInvites(actor, null);
-    const scanner = yield* access.issueScannerInvite(actor, 'Einlass Haupteingang (Demo)');
+    const generated = (yield* events.structure(event.id)).schools;
+    const missing = fixture.schools.filter((f) => !generated.some((g) => g.code === f.code));
+    if (missing.length > 0) {
+      return yield* Effect.die(new Error('fixture school codes do not match generated codes'));
+    }
+    yield* roster.generate(actor, new Map(fixture.schools.map((s) => [s.code, s.size])));
+    const codes = yield* access.issueParticipantInvites(actor, 'missing');
+    const scanner = yield* access.issueStaffInvite(actor, 'scanner', 'Einlass Haupteingang (Demo)');
+    const infopoint = yield* access.issueStaffInvite(actor, 'infopoint', 'Info-Point Foyer (Demo)');
 
     const submitted = new Set<string>();
     if (options.state === 'preferences_open') {
@@ -223,5 +263,6 @@ export const seedFixture = (options: SeedOptions) =>
         submitted: c.participantId ? submitted.has(c.participantId) : false,
       })),
       scannerCode: scanner.code,
+      infopointCode: infopoint.code,
     } satisfies SeedResult;
   });

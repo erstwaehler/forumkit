@@ -4,7 +4,7 @@
  * (test-results/), contain only synthetic data and no credentials.
  */
 import { expect, type Page, test } from '@playwright/test';
-import { fixture, open } from './helpers';
+import { fixture, login, open } from './helpers';
 
 const viewports = [
   { name: 'mobile', width: 390, height: 844 },
@@ -21,7 +21,7 @@ async function noHorizontalScroll(page: Page) {
 for (const vp of viewports) {
   test(`public and participant pages fit on ${vp.name}`, async ({ page }, info) => {
     await page.setViewportSize(vp);
-    for (const path of ['/', '/teilnahme', '/scan', '/orga/anmelden']) {
+    for (const path of ['/', '/teilnahme', '/scan', '/info', '/einladung', '/orga/anmelden']) {
       await open(page, path);
       await expect(page.getByRole('heading', { level: 1 })).toBeVisible();
       await expect(page.getByText('Demo mit ausschließlich synthetischen Daten')).toBeVisible();
@@ -30,9 +30,7 @@ for (const vp of viewports) {
     const data = await fixture();
     const participant = data.participants.find((p) => !p.submitted);
     if (!participant) throw new Error('fixture has no open participant');
-    await open(page, '/teilnahme');
-    await page.getByLabel('Einladungscode').fill(participant.code);
-    await page.getByRole('button', { name: 'Weiter' }).click();
+    await open(page, `/einladung#${participant.code}`);
     await expect(page.getByRole('heading', { level: 1, name: 'Deine Wunschthemen' })).toBeVisible();
     await noHorizontalScroll(page);
     await page.screenshot({ path: info.outputPath(`teilnahme-${vp.name}.png`), fullPage: true });
@@ -41,28 +39,29 @@ for (const vp of viewports) {
   test(`organizer pages fit on ${vp.name}`, async ({ page }, info) => {
     await page.setViewportSize(vp);
     const data = await fixture();
-    await open(page, '/orga/anmelden');
-    await page.getByLabel('E-Mail-Adresse').fill(data.organizer.email);
-    await page.getByLabel('Passwort').fill(data.organizer.password);
-    await page.getByRole('button', { name: 'Anmelden' }).click();
+    await login(page, data.organizer);
     await expect(page).toHaveURL(/\/orga$/);
+    const base = `/orga/${data.eventSlug}`;
     for (const [path, heading] of [
-      ['/orga', /Erstwählerforum Demo 2027/],
-      ['/orga/veranstaltung', 'Veranstaltung'],
-      ['/orga/schulen', 'Schulen'],
-      ['/orga/teilnehmer', 'Teilnehmende'],
-      ['/orga/themen', 'Themen'],
-      ['/orga/raeume', 'Räume'],
-      ['/orga/zeitplan', 'Zeitplan'],
-      ['/orga/zuteilung', 'Zuteilung'],
-      ['/orga/einlass', 'Einlass'],
+      ['/orga', 'Veranstaltungen'],
+      [base, 'Übersicht'],
+      [`${base}/einstellungen`, 'Einstellungen'],
+      [`${base}/schulen`, 'Schulen'],
+      [`${base}/teilnehmende`, 'Teilnehmende'],
+      [`${base}/themen`, 'Themen'],
+      [`${base}/raeume`, 'Räume'],
+      [`${base}/zeitplan`, 'Zeitplan'],
+      [`${base}/zuteilung`, 'Zuteilung'],
+      [`${base}/einlass`, 'Einlass'],
+      [`${base}/zugaenge`, 'Zugänge'],
+      [`${base}/team`, 'Team'],
     ] as const) {
       await open(page, path);
       await expect(page).toHaveURL(new RegExp(`${path}(\\?.*)?$`));
       await expect(page.getByRole('heading', { level: 1, name: heading })).toBeVisible();
       await noHorizontalScroll(page);
     }
-    await open(page, '/orga');
+    await open(page, base);
     await page.screenshot({ path: info.outputPath(`orga-${vp.name}.png`), fullPage: true });
   });
 }

@@ -1,8 +1,8 @@
 import { createFileRoute, redirect, useNavigate } from '@tanstack/react-router';
 import { useServerFn } from '@tanstack/react-start';
-import { type FormEvent, useEffect, useState } from 'react';
+import { type FormEvent, useState } from 'react';
 import { Button, Field, Input, Notice } from '../../components/ui';
-import { getParticipantHome, redeemParticipant } from '../../functions/access.functions';
+import { getParticipantHome, redeemInvitation } from '../../functions/access.functions';
 
 export const Route = createFileRoute('/teilnahme/')({
   head: () => ({ meta: [{ title: 'Teilnahme · ForumKit Demo' }] }),
@@ -14,29 +14,29 @@ export const Route = createFileRoute('/teilnahme/')({
 });
 
 function Entry() {
-  const redeem = useServerFn(redeemParticipant);
+  const redeem = useServerFn(redeemInvitation);
   const navigate = useNavigate();
   const [code, setCode] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-
-  // Optional prefill from the URL fragment (#CODE). Fragments are never sent to the server.
-  useEffect(() => {
-    const hash = window.location.hash.slice(1);
-    if (/^[0-9A-Za-z-]{20,30}$/.test(hash)) {
-      setCode(hash.toUpperCase());
-      history.replaceState(null, '', window.location.pathname);
-    }
-  }, []);
 
   async function submit(e: FormEvent) {
     e.preventDefault();
     setBusy(true);
     setError(null);
     try {
-      const result = await redeem({ data: { code } });
-      if (result.ok) await navigate({ to: '/teilnahme/themen' });
-      else setError(result.message);
+      // A pasted full link works too: only the part after # is the code.
+      const value = code.includes('#') ? (code.split('#').pop() ?? '') : code;
+      const result = await redeem({ data: { code: value } });
+      if (result.ok) {
+        const to =
+          result.data.kind === 'scanner'
+            ? '/scan'
+            : result.data.kind === 'infopoint'
+              ? '/info'
+              : '/teilnahme/themen';
+        await navigate({ to });
+      } else setError(result.message);
     } catch {
       setError('Keine Verbindung. Bitte versuche es erneut.');
     } finally {
@@ -48,8 +48,8 @@ function Entry() {
     <main id="inhalt" className="mx-auto max-w-md px-4 py-10">
       <h1 className="text-2xl font-semibold">Willkommen zum Erstwählerforum</h1>
       <p className="mt-2 text-muted">
-        Gib den Einladungscode ein, den du über deine Schule bekommen hast. Danach kannst du deine
-        Wunschthemen wählen.
+        Am einfachsten öffnest du deinen persönlichen Einladungslink. Falls das nicht geht, gib hier
+        den Code aus der Einladung ein.
       </p>
       <form onSubmit={submit} className="mt-6 flex flex-col gap-4" noValidate>
         <Field
@@ -78,8 +78,8 @@ function Entry() {
         {error ? <Notice tone="danger">{error}</Notice> : null}
       </form>
       <p className="mt-8 text-xs text-muted">
-        Wir speichern nur deinen Anzeigenamen, deine Schule und deine Themenwünsche. Deine Wünsche
-        sieht nur das Organisationsteam, und nur zur Zuteilung.
+        Wir speichern nur eine Referenz, deine Schule und deine Themenwünsche. Deine Wünsche sieht
+        nur das Organisationsteam, und nur für die Zuteilung.
       </p>
     </main>
   );

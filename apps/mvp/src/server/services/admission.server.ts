@@ -14,7 +14,7 @@ import { type DomainError, fail } from '../../domain/errors';
 import { scheduleVisible } from '../../domain/phases';
 import { deriveTicketCode, secretDigest } from '../crypto.server';
 import { audit, loadEvent, mapSqlError } from '../sql.server';
-import type { ParticipantActor, ScannerActor } from './access.server';
+import type { ParticipantActor, StaffActor } from './access.server';
 import type { OrganizerActor } from './structure.server';
 
 export interface ScheduleItem {
@@ -64,6 +64,22 @@ export interface ScanResult {
   readonly admittedAt: string | null;
 }
 
+/** Info Point search hit: never preferences; names only when the event collects them. */
+export interface InfoHit {
+  readonly participantId: string;
+  readonly ref: string;
+  readonly name: string | null;
+  readonly schoolName: string;
+}
+
+export interface InfoDetail extends InfoHit {
+  readonly published: boolean;
+  readonly timeZone: string;
+  readonly items: ReadonlyArray<ScheduleItem>;
+  readonly pass: 'active' | 'revoked' | 'none';
+  readonly admittedAt: string | null;
+}
+
 export interface AdmissionOverview {
   readonly participants: number;
   readonly admitted: number;
@@ -98,8 +114,14 @@ export class AdmissionService extends Context.Service<
       actor: ParticipantActor,
       secret: Redacted.Redacted<string>,
     ): Effect.Effect<PassView, DomainError>;
+    infoSearch(
+      actor: StaffActor,
+      mode: 'ref' | 'school' | 'name',
+      query: string,
+    ): Effect.Effect<{ hits: ReadonlyArray<InfoHit>; truncated: boolean }, DomainError>;
+    infoDetail(actor: StaffActor, participantId: string): Effect.Effect<InfoDetail, DomainError>;
     scan(
-      actor: ScannerActor,
+      actor: StaffActor,
       rawCode: string,
       method: 'qr' | 'manual',
     ): Effect.Effect<ScanResult, DomainError>;
@@ -116,8 +138,8 @@ export class AdmissionService extends Context.Service<
       const sql = yield* SqlClient.SqlClient;
 
       const participantInfo = (eventId: string, participantId: string) =>
-        sql<{ label: string; schoolCode: string; marketSlotId: string | null }>`
-          SELECT p.display_label AS label, s.code AS school_code, s.market_slot_id
+        sql<{ label: string; schoolCode: string }>`
+          SELECT coalesce(p.display_label, p.ref) AS label, s.code AS school_code
           FROM mvp.participant p JOIN mvp.school s ON s.id = p.school_id
           WHERE p.id = ${participantId} AND p.event_id = ${eventId}`.pipe(
           Effect.map((rows) => rows[0]),
@@ -126,7 +148,6 @@ export class AdmissionService extends Context.Service<
       const scheduleItems = (
         eventId: string,
         participantId: string,
-        marketSlotId: string | null,
         market: { name: string; location: string },
       ) =>
         Effect.gen(function* () {
@@ -152,19 +173,21 @@ export class AdmissionService extends Context.Service<
             title: s.title,
             location: s.location,
           }));
-          if (marketSlotId) {
-            const slot = (yield* sql<{ startsAt: Date; endsAt: Date; label: string }>`
-              SELECT starts_at, ends_at, label FROM mvp.time_slot WHERE id = ${marketSlotId}`)[0];
-            if (slot) {
-              items.push({
-                kind: 'market',
-                startsAt: slot.startsAt.toISOString(),
-                endsAt: slot.endsAt.toISOString(),
-                slotLabel: slot.label,
-                title: market.name,
-                location: market.location,
-              });
-            }
+          // The political market is visited in mixed school groups during the
+          // participant's free slot(s); it is not bound to a school.
+          const slots = yield* sql<{ startsAt: Date; endsAt: Date; label: string }>`
+            SELECT starts_at, ends_at, label FROM mvp.time_slot WHERE event_id = ${eventId} ORDER BY starts_at`;
+          for (const slot of slots) {
+            const start = slot.startsAt.toISOString();
+            if (items.some((i) => i.startsAt === start)) continue;
+            items.push({
+              kind: 'market',
+              startsAt: start,
+              endsAt: slot.endsAt.toISOString(),
+              slotLabel: slot.label,
+              title: market.name,
+              location: market.location,
+            });
           }
           return items.sort((a, b) => a.startsAt.localeCompare(b.startsAt));
         });
@@ -182,7 +205,7 @@ export class AdmissionService extends Context.Service<
             startsOn: event.startsOn,
             participantLabel: info.label,
             items: published
-              ? yield* scheduleItems(actor.eventId, actor.participantId, info.marketSlotId, {
+              ? yield* scheduleItems(actor.eventId, actor.participantId, {
                   name: event.marketName,
                   location: event.marketLocation,
                 })
@@ -297,8 +320,88 @@ export class AdmissionService extends Context.Service<
           } satisfies ScanResult;
         });
 
-      const scan = (actor: ScannerActor, rawCode: string, method: 'qr' | 'manual') =>
+      const infoSearch = (actor: StaffActor, mode: 'ref' | 'school' | 'name', query: string) =>
         Effect.gen(function* () {
+          if (actor.kind !== 'infopoint') return yield* Effect.fail(fail.forbidden());
+          const event = yield* loadEvent(sql, actor.eventId);
+          if (mode === 'name' && !event.collectNames) {
+            return yield* Effect.fail(
+              fail.invalid('Für diese Veranstaltung werden keine Namen erfasst.'),
+            );
+          }
+          const q = query.trim();
+          if (q.length < (mode === 'name' ? 2 : 1)) {
+            return yield* Effect.fail(fail.invalid('Bitte gib einen Suchbegriff ein.'));
+          }
+          const like = `%${q.replaceAll(/[\\%_]/g, (m) => `\\${m}`)}%`;
+          const condition =
+            mode === 'ref'
+              ? sql`upper(p.ref) = upper(${q})`
+              : mode === 'school'
+                ? sql`(upper(s.code) = upper(${q}) OR s.name ILIKE ${like})`
+                : sql`p.display_label ILIKE ${like}`;
+          const rows = yield* sql<{
+            participantId: string;
+            ref: string;
+            name: string | null;
+            schoolName: string;
+          }>`SELECT p.id AS participant_id, p.ref, p.display_label AS name, s.name AS school_name
+            FROM mvp.participant p JOIN mvp.school s ON s.id = p.school_id
+            WHERE p.event_id = ${actor.eventId} AND ${condition}
+            ORDER BY s.name, p.ref LIMIT 51`;
+          yield* audit(sql, actor.eventId, `infopoint:${actor.sessionId}`, 'infopoint.search', {
+            mode,
+            hits: Math.min(rows.length, 50),
+          });
+          return {
+            hits: rows
+              .slice(0, 50)
+              .map((r) => ({ ...r, name: event.collectNames ? r.name : null })),
+            truncated: rows.length > 50,
+          };
+        }).pipe(mapSqlError());
+
+      const infoDetail = (actor: StaffActor, participantId: string) =>
+        Effect.gen(function* () {
+          if (actor.kind !== 'infopoint') return yield* Effect.fail(fail.forbidden());
+          const event = yield* loadEvent(sql, actor.eventId);
+          const row = (yield* sql<{
+            participantId: string;
+            ref: string;
+            name: string | null;
+            schoolName: string;
+          }>`SELECT p.id AS participant_id, p.ref, p.display_label AS name, s.name AS school_name
+            FROM mvp.participant p JOIN mvp.school s ON s.id = p.school_id
+            WHERE p.id = ${participantId} AND p.event_id = ${actor.eventId}`)[0];
+          if (!row) return yield* Effect.fail(fail.notFound('Teilnehmende Person'));
+          const published = scheduleVisible(event.phase);
+          const tickets = yield* sql<{ revoked: boolean }>`SELECT revoked_at IS NOT NULL AS revoked
+            FROM mvp.ticket WHERE participant_id = ${row.participantId}`;
+          const entry = (yield* sql<{ admittedAt: Date }>`SELECT admitted_at FROM mvp.admission
+            WHERE participant_id = ${row.participantId} AND kind = 'entry'`)[0];
+          return {
+            ...row,
+            name: event.collectNames ? row.name : null,
+            published,
+            timeZone: event.timeZone,
+            items: published
+              ? yield* scheduleItems(actor.eventId, row.participantId, {
+                  name: event.marketName,
+                  location: event.marketLocation,
+                })
+              : [],
+            pass: tickets.some((t) => !t.revoked)
+              ? 'active'
+              : tickets.length > 0
+                ? 'revoked'
+                : 'none',
+            admittedAt: entry?.admittedAt.toISOString() ?? null,
+          } satisfies InfoDetail;
+        }).pipe(mapSqlError());
+
+      const scan = (actor: StaffActor, rawCode: string, method: 'qr' | 'manual') =>
+        Effect.gen(function* () {
+          if (actor.kind !== 'scanner') return yield* Effect.fail(fail.forbidden());
           const event = yield* loadEvent(sql, actor.eventId);
           if (event.phase !== 'admission') {
             return { status: 'not_open', participant: null, admittedAt: null } satisfies ScanResult;
@@ -371,7 +474,7 @@ export class AdmissionService extends Context.Service<
 
       const findByRef = (eventId: string, ref: string) =>
         sql<{ id: string; ref: string; label: string; schoolCode: string }>`
-          SELECT p.id, p.ref, p.display_label AS label, s.code AS school_code FROM mvp.participant p
+          SELECT p.id, p.ref, coalesce(p.display_label, p.ref) AS label, s.code AS school_code FROM mvp.participant p
           JOIN mvp.school s ON s.id = p.school_id WHERE p.event_id = ${eventId} AND p.ref = ${ref}`.pipe(
           Effect.flatMap((rows) =>
             rows[0] ? Effect.succeed(rows[0]) : Effect.fail(fail.notFound('Teilnehmende Person')),
@@ -450,6 +553,8 @@ export class AdmissionService extends Context.Service<
       return AdmissionService.of({
         schedule,
         pass,
+        infoSearch,
+        infoDetail,
         scan,
         overview,
         lookup,

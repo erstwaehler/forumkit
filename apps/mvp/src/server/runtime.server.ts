@@ -11,6 +11,7 @@ import { makeSqlLayer } from './db.server';
 import { AccessService } from './services/access.server';
 import { AdmissionService } from './services/admission.server';
 import { AllocationService } from './services/allocation.server';
+import { MembershipService } from './services/membership.server';
 import { PreferenceService } from './services/preferences.server';
 import { RosterService } from './services/roster.server';
 import { EventService } from './services/structure.server';
@@ -20,6 +21,7 @@ export type AppServices =
   | AccessService
   | AdmissionService
   | AllocationService
+  | MembershipService
   | PreferenceService
   | RosterService
   | EventService;
@@ -29,6 +31,7 @@ export const makeAppLayer = (config: Pick<MvpConfig, 'databaseUrl'>, maxConnecti
     AccessService.layer,
     AdmissionService.layer,
     AllocationService.layer,
+    MembershipService.layer,
     PreferenceService.layer,
     RosterService.layer,
     EventService.layer,

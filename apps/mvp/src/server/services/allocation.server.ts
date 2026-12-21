@@ -162,9 +162,8 @@ export class AllocationService extends Context.Service<
             capacity: number;
           }>`
             SELECT id, topic_id, slot_id, capacity FROM mvp.session WHERE event_id = ${eventId} ORDER BY id`;
-          const participants = yield* sql<{ id: string; marketSlotId: string | null }>`
-            SELECT p.id, s.market_slot_id FROM mvp.participant p JOIN mvp.school s ON s.id = p.school_id
-            WHERE p.event_id = ${eventId} ORDER BY p.id`;
+          const participants = yield* sql<{ id: string }>`
+            SELECT p.id FROM mvp.participant p WHERE p.event_id = ${eventId} ORDER BY p.id`;
           const choices = yield* sql<{ participantId: string; topicId: string }>`
             SELECT participant_id, topic_id FROM mvp.preference_choice WHERE event_id = ${eventId}
             ORDER BY participant_id, rank`;
@@ -184,7 +183,7 @@ export class AllocationService extends Context.Service<
             participants: participants.map((p) => ({
               id: p.id,
               preferences: prefs.get(p.id) ?? [],
-              blockedSlotIds: p.marketSlotId ? [p.marketSlotId] : [],
+              blockedSlotIds: [],
             })),
             assignmentCount: event.assignmentCount,
             seed,
@@ -368,7 +367,7 @@ export class AllocationService extends Context.Service<
                   label: string;
                   schoolCode: string;
                 }>`
-                  SELECT p.id AS participant_id, p.ref, p.display_label AS label, s.code AS school_code
+                  SELECT p.id AS participant_id, p.ref, coalesce(p.display_label, p.ref) AS label, s.code AS school_code
                   FROM mvp.participant p JOIN mvp.school s ON s.id = p.school_id
                   WHERE p.id IN ${sql.in(incompleteIds.slice(0, 200))} ORDER BY s.code, p.ref`;
           return {
@@ -400,9 +399,8 @@ export class AllocationService extends Context.Service<
             ref: string;
             label: string;
             schoolCode: string;
-            marketSlotId: string | null;
           }>`
-            SELECT p.id, p.ref, p.display_label AS label, s.code AS school_code, s.market_slot_id
+            SELECT p.id, p.ref, coalesce(p.display_label, p.ref) AS label, s.code AS school_code
             FROM mvp.participant p JOIN mvp.school s ON s.id = p.school_id
             WHERE p.event_id = ${eventId} AND p.ref = ${ref}`)[0];
           if (!p) return yield* Effect.fail(fail.notFound('Teilnehmende Person'));
@@ -439,7 +437,7 @@ export class AllocationService extends Context.Service<
             WHERE run_id = ${runId} AND participant_id = ${p.id}`;
           const prefs = (yield* sql<{ topicId: string }>`SELECT topic_id FROM mvp.preference_choice
             WHERE participant_id = ${p.id} ORDER BY rank`).map((c) => c.topicId);
-          const blocked = new Set(p.marketSlotId ? [...(overlap.get(p.marketSlotId) ?? [])] : []);
+          const blocked = new Set<string>();
           return {
             participant: { id: p.id, ref: p.ref, label: p.label, schoolCode: p.schoolCode },
             slots: slots.map((slot) => {
@@ -676,7 +674,7 @@ export class AllocationService extends Context.Service<
               school: string;
             }>`
               SELECT s.label AS slot, s.starts_at, s.ends_at, r.name AS room, t.title AS topic,
-                p.ref, p.display_label AS label, sc.code AS school
+                p.ref, coalesce(p.display_label, p.ref) AS label, sc.code AS school
               FROM mvp.assignment a JOIN mvp.session x ON x.id = a.session_id
               JOIN mvp.time_slot s ON s.id = x.slot_id JOIN mvp.room r ON r.id = x.room_id
               JOIN mvp.topic t ON t.id = x.topic_id JOIN mvp.participant p ON p.id = a.participant_id

@@ -5,7 +5,13 @@ import QRCode from 'qrcode';
 
 export interface E2EFixture {
   readonly organizer: { readonly email: string; readonly password: string };
+  readonly otherOrganizer: { readonly email: string; readonly password: string };
   readonly eventId: string;
+  readonly eventSlug: string;
+  readonly otherEventSlug: string;
+  readonly otherEventId: string;
+  readonly scannerCode: string;
+  readonly infopointCode: string;
   readonly participants: ReadonlyArray<{
     readonly ref: string;
     readonly code: string;
@@ -60,4 +66,25 @@ export async function qrVideo(payload: string, dir: string): Promise<string> {
 export async function open(page: Page, path: string) {
   await page.goto(path);
   await page.locator('html[data-hydrated="true"]').waitFor({ state: 'attached', timeout: 30_000 });
+}
+
+/** Signs in an organizer and waits for the event list. */
+export async function login(page: Page, who: { email: string; password: string }) {
+  await open(page, '/orga/anmelden');
+  await page.getByLabel('E-Mail-Adresse').fill(who.email);
+  await page.getByLabel('Passwort').fill(who.password);
+  await page.getByRole('button', { name: 'Anmelden' }).click();
+  await page.getByRole('heading', { level: 1, name: 'Veranstaltungen' }).waitFor();
+}
+
+/** Picks an option in an accessible custom select (Radix Select). */
+export async function choose(page: Page, label: string, option: string) {
+  await page.getByRole('combobox', { name: label }).click();
+  await page.getByRole('option', { name: option, exact: true }).click();
+}
+
+/** Confirms the open confirmation dialog with the given button. */
+export async function confirm(page: Page, button: string) {
+  await page.getByRole('dialog').getByRole('button', { name: button, exact: true }).click();
+  await page.getByRole('dialog').waitFor({ state: 'detached' });
 }

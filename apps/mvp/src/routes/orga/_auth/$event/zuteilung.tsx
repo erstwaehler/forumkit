@@ -1,10 +1,21 @@
 import { createFileRoute, useNavigate } from '@tanstack/react-router';
 import { useServerFn } from '@tanstack/react-start';
 import { type FormEvent, useState } from 'react';
-import { fmtPct, RatioCell } from '../../../components/charts';
-import { Badge, Button, Field, Input, Notice, Panel, Select, Stat } from '../../../components/ui';
-import type { Diagnostic } from '../../../domain/allocation';
-import { formatDateTime, formatTime } from '../../../domain/time';
+import { fmtPct, RatioCell, TopicDemand } from '../../../../components/charts';
+import { ConfirmDialog } from '../../../../components/overlay';
+import {
+  Badge,
+  Button,
+  Field,
+  Input,
+  Notice,
+  PageHeader,
+  Panel,
+  Select,
+  Stat,
+} from '../../../../components/ui';
+import type { Diagnostic } from '../../../../domain/allocation';
+import { formatDateTime, formatTime } from '../../../../domain/time';
 import {
   copyRun,
   deleteRun,
@@ -14,20 +25,21 @@ import {
   getParticipantPlan,
   moveAssignment,
   publishRun,
-} from '../../../functions/orga.functions';
-import { downloadText, must, useAction } from '../../../lib/actions';
-import type { ParticipantPlan, RunDetail } from '../../../server/services/allocation.server';
-import { TopicDemand } from './index';
+} from '../../../../functions/orga.functions';
+import { downloadText, must, useAction } from '../../../../lib/actions';
+import type { ParticipantPlan, RunDetail } from '../../../../server/services/allocation.server';
 
-export const Route = createFileRoute('/orga/_app/zuteilung')({
-  head: () => ({ meta: [{ title: 'Zuteilung · ForumKit Orga' }] }),
+export const Route = createFileRoute('/orga/_auth/$event/zuteilung')({
   validateSearch: (search: Record<string, unknown>): { run?: string } =>
     typeof search['run'] === 'string' && /^[0-9a-f-]{36}$/.test(search['run'])
       ? { run: search['run'] }
       : {},
   loaderDeps: ({ search }) => ({ run: search.run ?? null }),
-  loader: async ({ deps }) =>
-    must(await getAllocation({ data: { runId: deps.run } }), '/orga/anmelden'),
+  loader: async ({ deps, context }) =>
+    must(
+      await getAllocation({ data: { eventId: context.event.id, runId: deps.run } }),
+      '/orga/anmelden',
+    ),
   component: Allocation,
 });
 
@@ -42,10 +54,11 @@ const statusLabel = {
 function Allocation() {
   const data = Route.useLoaderData();
   const { event, stats, runs, detail } = data;
-  const navigate = useNavigate({ from: '/orga/zuteilung' });
+  const navigate = useNavigate({ from: '/orga/$event/zuteilung' });
   const generate = useServerFn(generateRun);
   const action = useAction();
-  const canGenerate = event.phase === 'preferences_closed' || event.phase === 'allocation_draft';
+  const canGenerate =
+    !event.archived && (event.phase === 'preferences_closed' || event.phase === 'allocation_draft');
 
   async function submit(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
@@ -57,8 +70,8 @@ function Allocation() {
   }
 
   return (
-    <div className="flex flex-col gap-6">
-      <h1 className="text-2xl font-semibold">Zuteilung</h1>
+    <div className="flex flex-col gap-5">
+      <PageHeader title="Zuteilung" />
       <dl className="grid grid-cols-2 gap-3 md:grid-cols-4">
         <Stat label="Teilnehmende" value={stats.participants} />
         <Stat
@@ -87,7 +100,7 @@ function Allocation() {
                   {...p}
                   name="seed"
                   defaultValue={`v${runs.length + 1}`}
-                  pattern="[A-Za-z0-9_-]{1,64}"
+                  pattern="[A-Za-z0-9_\-]{1,64}"
                   className="w-48"
                 />
               )}
@@ -210,7 +223,7 @@ function RunDetailView({
   const copy = useServerFn(copyRun);
   const remove = useServerFn(deleteRun);
   const exportFn = useServerFn(exportRun);
-  const navigate = useNavigate({ from: '/orga/zuteilung' });
+  const navigate = useNavigate({ from: '/orga/$event/zuteilung' });
   const action = useAction();
   const run = detail.run;
   const isDraft = run.status === 'draft';
@@ -233,23 +246,22 @@ function RunDetailView({
       actions={
         <>
           {isDraft && phase === 'allocation_draft' ? (
-            <Button
+            <ConfirmDialog
+              trigger={
+                <Button disabled={run.stale || detail.violations > 0}>Veröffentlichen</Button>
+              }
+              title={`Version ${run.version} veröffentlichen?`}
+              description="Teilnehmende sehen danach ihren Zeitplan und Pass; Info-Point und Einlass arbeiten mit dieser Version."
+              confirmLabel="Veröffentlichen"
+              tone="primary"
               busy={action.busy}
-              disabled={run.stale || detail.violations > 0}
-              onClick={() => {
-                if (
-                  !window.confirm(
-                    `Version ${run.version} veröffentlichen? Teilnehmende sehen danach ihren Zeitplan.`,
-                  )
-                )
-                  return;
-                void action.run(() =>
+              error={action.error}
+              onConfirm={() =>
+                action.run(() =>
                   publish({ data: { eventId, runId: run.id, revision: run.revision } }),
-                );
-              }}
-            >
-              Veröffentlichen
-            </Button>
+                )
+              }
+            />
           ) : null}
           {phase === 'allocation_draft' || phase === 'preferences_closed' ? (
             <Button
@@ -272,18 +284,21 @@ function RunDetailView({
             Zusammenfassung (CSV)
           </Button>
           {isDraft ? (
-            <Button
-              variant="danger"
-              onClick={async () => {
-                if (!window.confirm(`Entwurf v${run.version} löschen?`)) return;
+            <ConfirmDialog
+              trigger={<Button variant="danger">Löschen</Button>}
+              title={`Entwurf v${run.version} löschen?`}
+              description="Der Entwurf und alle manuellen Änderungen daran werden gelöscht."
+              confirmLabel="Löschen"
+              busy={action.busy}
+              error={action.error}
+              onConfirm={async () => {
                 const ok = await action.run(() => remove({ data: { eventId, runId: run.id } }), {
                   invalidate: false,
                 });
                 if (ok) await navigate({ search: {} });
+                return ok;
               }}
-            >
-              Löschen
-            </Button>
+            />
           ) : null}
         </>
       }
@@ -464,7 +479,7 @@ function MoveTool({
   const [message, setMessage] = useState<string | null>(null);
 
   async function reload(ref: string) {
-    setPlan(await action.run(() => load({ data: { runId, ref } }), { invalidate: false }));
+    setPlan(await action.run(() => load({ data: { eventId, runId, ref } }), { invalidate: false }));
   }
   async function find(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();

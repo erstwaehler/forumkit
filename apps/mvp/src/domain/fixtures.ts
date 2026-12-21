@@ -18,13 +18,13 @@ export interface FixtureEvent {
   readonly venue: string;
   readonly timeZone: string;
   readonly date: string;
-  readonly schools: ReadonlyArray<{ code: string; name: string; marketSlot: string | null }>;
+  /** `code` is what `schoolCode(name)` generates; `size` is the synthetic roster size. */
+  readonly schools: ReadonlyArray<{ code: string; name: string; size: number }>;
   readonly rooms: ReadonlyArray<{ code: string; name: string; capacity: number }>;
   readonly slots: ReadonlyArray<FixtureSlot>;
   readonly topics: ReadonlyArray<{ code: string; title: string; description: string }>;
-  /** [topicCode, roomCode, slotCode, capacity] */
+  /** Manually planned sessions [topicCode, roomCode, slotCode, capacity]. */
   readonly sessions: ReadonlyArray<readonly [string, string, string, number]>;
-  readonly participantsPerSchool: number;
 }
 
 const topics = [
@@ -36,7 +36,18 @@ const topics = [
   ['ARBEIT', 'Ausbildung und Arbeit', 'Übergang von der Schule in Ausbildung und Studium.'],
   ['DEMOKRATIE', 'Mitbestimmung ab 16', 'Wahlalter, Jugendparlamente und Beteiligung.'],
   ['GESUNDHEIT', 'Gesundheit und Pflege', 'Versorgung in der Region und psychische Gesundheit.'],
+  ['KULTUR', 'Jugendkultur und Freizeit', 'Treffpunkte, Vereine und Kulturangebote.'],
+  ['SICHERHEIT', 'Sicherheit im Alltag', 'Polizei, Prävention und Zivilcourage.'],
+  ['RENTE', 'Generationengerechtigkeit', 'Rente, Schulden und wer was bezahlt.'],
+  ['MIGRATION', 'Ankommen und Zusammenleben', 'Integration, Sprache und Teilhabe.'],
+  ['ENERGIE', 'Energiepreise', 'Strom, Heizen und die Energiewende.'],
+  ['LANDWIRTSCHAFT', 'Landwirtschaft und Ernährung', 'Höfe, Preise und regionale Lebensmittel.'],
+  ['MEDIEN', 'Nachrichten und Desinformation', 'Wie Informationen entstehen und geprüft werden.'],
+  ['BILDUNG', 'Schule der Zukunft', 'Lehrkräftemangel, Ganztag und Lernmittel.'],
 ] as const;
+
+const topicRows = (n: number) =>
+  topics.slice(0, n).map(([code, title, description]) => ({ code, title, description }));
 
 const slots: FixtureSlot[] = [
   { code: 'S1', label: 'Runde 1', start: '09:30', end: '10:30' },
@@ -44,7 +55,13 @@ const slots: FixtureSlot[] = [
   { code: 'S3', label: 'Runde 3', start: '12:30', end: '13:30' },
 ];
 
-/** Small human-review fixture: 4 schools × 24 participants = 96. */
+/**
+ * Small review fixture modelled on an Erstwählerforum day: 5 fictional schools
+ * of uneven size (140 synthetic participants), ordinary classrooms plus a few
+ * larger rooms, 10 topics, 3 rounds. Every participant gets 2 discussions; the
+ * remaining round is the political market, visited in mixed school groups.
+ * Numbers are illustrative only; they do not describe a real event.
+ */
 export const smallEvent: FixtureEvent = {
   slug: 'demo-forum-2027',
   name: 'Erstwählerforum Demo 2027',
@@ -52,69 +69,112 @@ export const smallEvent: FixtureEvent = {
   timeZone: 'Europe/Berlin',
   date: '2027-03-11',
   schools: [
-    { code: 'NORD', name: 'Gymnasium Nordufer (fiktiv)', marketSlot: 'S1' },
-    { code: 'HAFEN', name: 'Oberschule am Hafen (fiktiv)', marketSlot: 'S2' },
-    { code: 'GEEST', name: 'Berufsbildende Schule Geest (fiktiv)', marketSlot: 'S3' },
-    { code: 'MARSCH', name: 'Gesamtschule Marschland (fiktiv)', marketSlot: 'S1' },
+    { code: 'ATHE', name: 'Gymnasium Athenaeum (fiktiv)', size: 34 },
+    { code: 'HAFE', name: 'Oberschule am Hafen (fiktiv)', size: 30 },
+    { code: 'GEES', name: 'Berufsbildende Schulen Geest (fiktiv)', size: 28 },
+    { code: 'MARS', name: 'Integrierte Gesamtschule Marschland (fiktiv)', size: 26 },
+    { code: 'DEIC', name: 'Gymnasium am Deich (fiktiv)', size: 22 },
   ],
   rooms: [
-    { code: 'A101', name: 'Raum A101', capacity: 24 },
-    { code: 'A102', name: 'Raum A102', capacity: 24 },
-    { code: 'B201', name: 'Raum B201', capacity: 30 },
-    { code: 'AULA', name: 'Aula', capacity: 60 },
+    { code: 'A101', name: 'Raum A101', capacity: 30 },
+    { code: 'A102', name: 'Raum A102', capacity: 30 },
+    { code: 'A103', name: 'Raum A103', capacity: 28 },
+    { code: 'B201', name: 'Raum B201', capacity: 32 },
+    { code: 'B202', name: 'Raum B202', capacity: 26 },
+    { code: 'BIB', name: 'Bibliothek', capacity: 24 },
+    { code: 'MENSA', name: 'Mensa', capacity: 60 },
   ],
   slots,
-  topics: topics.slice(0, 6).map(([code, title, description]) => ({ code, title, description })),
+  topics: topicRows(10),
   sessions: [
-    ['KLIMA', 'AULA', 'S1', 40],
-    ['DIGITAL', 'A101', 'S1', 24],
-    ['VERKEHR', 'A102', 'S1', 20],
-    ['WOHNEN', 'B201', 'S1', 24],
-    ['EUROPA', 'AULA', 'S2', 40],
-    ['ARBEIT', 'A101', 'S2', 24],
-    ['KLIMA', 'A102', 'S2', 24],
-    ['DIGITAL', 'B201', 'S2', 24],
-    ['WOHNEN', 'AULA', 'S3', 40],
-    ['VERKEHR', 'A101', 'S3', 24],
-    ['EUROPA', 'A102', 'S3', 24],
-    ['ARBEIT', 'B201', 'S3', 24],
+    ['KLIMA', 'MENSA', 'S1', 60],
+    ['DIGITAL', 'A101', 'S1', 30],
+    ['VERKEHR', 'A102', 'S1', 30],
+    ['WOHNEN', 'B201', 'S1', 32],
+    ['EUROPA', 'A101', 'S2', 30],
+    ['ARBEIT', 'A102', 'S2', 30],
+    ['DEMOKRATIE', 'B201', 'S2', 32],
+    ['GESUNDHEIT', 'A103', 'S2', 28],
+    ['KULTUR', 'A101', 'S3', 30],
+    ['SICHERHEIT', 'A102', 'S3', 30],
+    ['KLIMA', 'B201', 'S3', 32],
+    ['DIGITAL', 'A103', 'S3', 28],
   ],
-  participantsPerSchool: 24,
 };
 
-/** Benchmark fixture: 12 schools × 100 participants = 1,200; 8 topics, 3 rounds. */
+/**
+ * Second, deliberately small event in another organization, used to show and
+ * test isolation between events.
+ */
+export const otherEvent: FixtureEvent = {
+  slug: 'regionalforum-sued-demo',
+  name: 'Regionalforum Süd (Demo)',
+  venue: 'Synthetisches Rathaus (Demo)',
+  timeZone: 'Europe/Berlin',
+  date: '2027-05-06',
+  schools: [
+    { code: 'LIND', name: 'Lindenschule (fiktiv)', size: 12 },
+    { code: 'BERG', name: 'Gymnasium Bergblick (fiktiv)', size: 10 },
+  ],
+  rooms: [{ code: 'SAAL', name: 'Ratssaal', capacity: 40 }],
+  slots: slots.slice(0, 2),
+  topics: topicRows(3),
+  sessions: [],
+};
+
+/**
+ * Benchmark fixture: 6 fictional schools of uneven size (1,200 participants),
+ * 16 topics, ordinary classrooms (24–32) plus an assembly hall and two larger
+ * rooms, 3 rounds.
+ */
 export const largeEvent: FixtureEvent = {
   slug: 'benchmark-forum-1200',
   name: 'Benchmark-Forum 1.200 (synthetisch)',
   venue: 'Synthetisches Veranstaltungszentrum (Demo)',
   timeZone: 'Europe/Berlin',
   date: '2027-03-12',
-  schools: Array.from({ length: 12 }, (_, i) => ({
-    code: `SCH${String(i + 1).padStart(2, '0')}`,
+  schools: [260, 230, 210, 190, 170, 140].map((size, i) => ({
+    code: `SYN${i + 1}`,
     name: `Synthetische Schule ${i + 1}`,
-    marketSlot: slots[i % 3]?.code ?? null,
+    size,
   })),
-  rooms: Array.from({ length: 10 }, (_, i) => ({
-    code: `R${String(i + 1).padStart(2, '0')}`,
-    name: `Raum ${i + 1}`,
-    capacity: i < 2 ? 120 : 80,
-  })),
+  rooms: [
+    { code: 'AULA', name: 'Aula', capacity: 150 },
+    { code: 'H1', name: 'Halle 1', capacity: 80 },
+    { code: 'H2', name: 'Halle 2', capacity: 80 },
+    ...Array.from({ length: 20 }, (_, i) => ({
+      code: `R${String(i + 1).padStart(2, '0')}`,
+      name: `Raum ${i + 1}`,
+      capacity: [24, 26, 28, 30, 32][i % 5] ?? 28,
+    })),
+  ],
   slots,
-  topics: topics.map(([code, title, description]) => ({ code, title, description })),
-  // Each slot: 8 topics across 10 rooms; ~880 seats per slot, 800 attendees per slot.
+  topics: topicRows(16),
+  // Manual plan (pre-solver): every room in every round, topics rotated.
   sessions: slots.flatMap((slot, s) =>
-    Array.from({ length: 10 }, (_, r) => {
-      const topic = topics[(r + s * 3) % topics.length]?.[0] ?? 'KLIMA';
-      const capacity = r < 2 ? 120 : 80;
-      return [topic, `R${String(r + 1).padStart(2, '0')}`, slot.code, capacity] as const;
+    [
+      'AULA',
+      'H1',
+      'H2',
+      ...Array.from({ length: 20 }, (_, i) => `R${String(i + 1).padStart(2, '0')}`),
+    ].map((room, r) => {
+      const topic = topics[(r + s * 5) % 16]?.[0] ?? 'KLIMA';
+      const capacity =
+        room === 'AULA'
+          ? 150
+          : room.startsWith('H')
+            ? 80
+            : ([24, 26, 28, 30, 32][(r - 3) % 5] ?? 28);
+      return [topic, room, slot.code, capacity] as const;
     }),
   ),
-  participantsPerSchool: 100,
 };
 
 /**
- * Deterministic synthetic preferences with realistic skew: some topics are more
- * popular. `responseRate` of participants submit; the rest have none.
+ * Deterministic synthetic preferences with a strong, uneven skew: topic
+ * popularity falls off roughly like 1/(1 + 0.45·i), so the first topics are
+ * several times as popular as the last. `responseRate` of participants submit;
+ * the rest have none.
  */
 export function syntheticPreferences(
   participantIds: ReadonlyArray<string>,
@@ -124,7 +184,7 @@ export function syntheticPreferences(
   responseRate = 0.9,
 ): Map<string, string[]> {
   const result = new Map<string, string[]>();
-  const weights = topicIds.map((_, i) => 1 + ((topicIds.length - i) % 4));
+  const weights = topicIds.map((_, i) => 1 / (1 + 0.45 * i));
   for (const pid of participantIds) {
     let h = stableHash(`${seed}:${pid}`);
     const next = () => {

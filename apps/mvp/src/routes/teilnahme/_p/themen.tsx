@@ -1,7 +1,8 @@
 import { createFileRoute } from '@tanstack/react-router';
 import { useServerFn } from '@tanstack/react-start';
 import { type FormEvent, useState } from 'react';
-import { Button, Field, Notice, Select } from '../../../components/ui';
+import { Choice } from '../../../components/overlay';
+import { Button, Field, Notice } from '../../../components/ui';
 import { formatDateTime } from '../../../domain/time';
 import { getParticipantHome, submitPreferences } from '../../../functions/access.functions';
 import { must, useAction } from '../../../lib/actions';
@@ -90,26 +91,22 @@ function Topics() {
           return (
             <Field key={rank} label={`${rank}. Wunsch`}>
               {(p) => (
-                <Select
+                <Choice
                   {...p}
                   value={value}
                   disabled={!open}
-                  onChange={(e) => {
+                  placeholder="Bitte wählen …"
+                  onValueChange={(next) => {
                     setSaved(null);
-                    setChoices((prev) => prev.map((c, i) => (i === index ? e.target.value : c)));
+                    setChoices((prev) => prev.map((c, i) => (i === index ? next : c)));
                   }}
-                >
-                  <option value="">Bitte wählen …</option>
-                  {home.topics.map((t) => (
-                    <option
-                      key={t.id}
-                      value={t.id}
-                      disabled={choices.includes(t.id) && value !== t.id}
-                    >
-                      {t.title}
-                    </option>
-                  ))}
-                </Select>
+                  options={home.topics.map((t) => ({
+                    value: t.id,
+                    label: t.title,
+                    // A topic already chosen for another rank cannot be chosen again.
+                    disabled: choices.includes(t.id) && value !== t.id,
+                  }))}
+                />
               )}
             </Field>
           );

@@ -12,7 +12,7 @@ import {
   setAccessCookie,
 } from './context.server';
 import { runAction } from './runtime.server';
-import { AccessService } from './services/access.server';
+import { type AccessKind, AccessService } from './services/access.server';
 import { AdmissionService } from './services/admission.server';
 import { EventService, type OrganizerActor } from './services/structure.server';
 
@@ -51,18 +51,23 @@ export const admissionAction = (kind: 'reentry' | 'revoke' | 'admit', data: unkn
     }),
   );
 
-export const redeemAccess = (kind: 'participant' | 'scanner', data: unknown) =>
+/**
+ * Exchanges an invitation token (from a link or typed) for a session cookie of
+ * the invitation's kind. Unknown, revoked, expired and exhausted tokens fail
+ * with the same generic message.
+ */
+export const redeemAccess = (data: unknown) =>
   runAction(
     Effect.gen(function* () {
-      yield* rateLimit(`redeem-${kind}`, 30, 60_000);
+      yield* rateLimit('redeem', 30, 60_000);
       const input = yield* decode(I.RedeemInput, data);
-      const { token } = yield* AccessService.use((s) => s.redeem(kind, input.code));
+      const { token, kind } = yield* AccessService.use((s) => s.redeem(input.code, input.expect));
       setAccessCookie(kind, token);
-      return true;
+      return { kind };
     }),
   );
 
-export const leaveAccess = (kind: 'participant' | 'scanner') =>
+export const leaveAccess = (kind: AccessKind) =>
   runAction(
     Effect.gen(function* () {
       const token = getCookie(ACCESS_COOKIE[kind]);

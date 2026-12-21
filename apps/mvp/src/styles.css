@@ -151,3 +151,22 @@ body {
 .fk-table th {
   position: relative;
 }
+
+/* Overlays (Radix): short fade only; reduced-motion users get none (above). */
+@keyframes fk-fade-in {
+  from {
+    opacity: 0;
+  }
+}
+.fk-overlay[data-state="open"],
+.fk-dialog[data-state="open"],
+.fk-popover[data-state="open"] {
+  animation: fk-fade-in 120ms ease-out;
+}
+.fk-input[data-placeholder] {
+  color: var(--fk-muted);
+}
+[cmdk-item][data-selected="true"] {
+  outline: 2px solid var(--fk-focus);
+  outline-offset: -2px;
+}

@@ -1,21 +1,21 @@
 import { createFileRoute } from '@tanstack/react-router';
 import { useServerFn } from '@tanstack/react-start';
-import { EntityEditor } from '../../../components/entity-editor';
-import { Panel } from '../../../components/ui';
-import { structureEditable } from '../../../domain/phases';
-import { formatTime, localParts } from '../../../domain/time';
+import { EntityEditor } from '../../../../components/entity-editor';
+import { PageHeader, Panel } from '../../../../components/ui';
+import { structureEditable } from '../../../../domain/phases';
+import { formatTime, localParts } from '../../../../domain/time';
 import {
   deleteEntity,
   getStructure,
   saveSession,
   saveSlot,
-} from '../../../functions/orga.functions';
-import { must } from '../../../lib/actions';
-import { LOCKED } from './veranstaltung';
+} from '../../../../functions/orga.functions';
+import { must } from '../../../../lib/actions';
+import { LOCKED } from './einstellungen';
 
-export const Route = createFileRoute('/orga/_app/zeitplan')({
-  head: () => ({ meta: [{ title: 'Zeitplan · ForumKit Orga' }] }),
-  loader: async () => must(await getStructure(), '/orga/anmelden'),
+export const Route = createFileRoute('/orga/_auth/$event/zeitplan')({
+  loader: async ({ context }) =>
+    must(await getStructure({ data: { eventId: context.event.id } }), '/orga/anmelden'),
   component: Schedule,
 });
 
@@ -25,7 +25,7 @@ function Schedule() {
   const saveS = useServerFn(saveSlot);
   const saveX = useServerFn(saveSession);
   const del = useServerFn(deleteEntity);
-  const editable = structureEditable(s.event.phase);
+  const editable = structureEditable(s.event.phase) && !s.event.archived;
   const slotLabel = (id: string) => {
     const slot = s.slots.find((x) => x.id === id);
     return slot
@@ -39,8 +39,11 @@ function Schedule() {
     room: s.rooms.find((r) => r.id === x.roomId),
   }));
   return (
-    <div className="flex flex-col gap-6">
-      <h1 className="text-2xl font-semibold">Zeitplan</h1>
+    <div className="flex flex-col gap-5">
+      <PageHeader
+        title="Zeitplan"
+        description="Zeitfenster und Gesprächsrunden. In Runden ohne Gespräch besuchen Teilnehmende den Politischen Markt."
+      />
       <EntityEditor
         title="Zeitfenster"
         description={`Uhrzeiten in der Zeitzone ${tz}.`}
@@ -48,18 +51,18 @@ function Schedule() {
         rowLabel={(r) => r.label}
         addLabel="Zeitfenster hinzufügen"
         editable={editable}
-        lockedReason={LOCKED}
+        lockedReason={s.event.archived ? undefined : LOCKED}
         columns={[
-          { header: 'Kürzel', cell: (r) => r.code },
-          { header: 'Bezeichnung', cell: (r) => r.label },
+          { header: 'Bezeichnung', cell: (r) => <span className="font-medium">{r.label}</span> },
+          { header: 'Kürzel', cell: (r) => r.code, secondary: true },
           {
             header: 'Zeit',
             cell: (r) => `${formatTime(r.startsAt, tz)}–${formatTime(r.endsAt, tz)}`,
           },
         ]}
         fields={[
-          { name: 'code', label: 'Kürzel', maxLength: 16 },
           { name: 'label', label: 'Bezeichnung', maxLength: 80 },
+          { name: 'code', label: 'Kürzel', maxLength: 16, narrow: true },
           { name: 'date', label: 'Datum', type: 'date' },
           { name: 'start', label: 'Beginn', type: 'time' },
           { name: 'end', label: 'Ende', type: 'time' },
@@ -88,7 +91,7 @@ function Schedule() {
       />
       <Panel
         title="Plätze je Zeitfenster"
-        description="Teilnehmende ohne Marktbesuch im Zeitfenster brauchen dort einen Platz, wenn sie alle übrigen Zeitfenster belegen müssen."
+        description={`Jede Person braucht ${s.event.assignmentCount} Plätze über alle Zeitfenster; die übrigen Runden verbringt sie auf dem Markt.`}
       >
         <div className="overflow-x-auto">
           <table className="fk-table">
@@ -102,22 +105,19 @@ function Schedule() {
                   Plätze
                 </th>
                 <th scope="col" className="num">
-                  Verfügbare Teilnehmende
+                  Teilnehmende
                 </th>
               </tr>
             </thead>
             <tbody>
               {s.slots.map((slot) => {
                 const inSlot = s.sessions.filter((x) => x.slotId === slot.id);
-                const atMarket = s.schools
-                  .filter((x) => x.marketSlotId === slot.id)
-                  .reduce((a, x) => a + x.participantCount, 0);
                 return (
                   <tr key={slot.id}>
                     <td>{slotLabel(slot.id)}</td>
                     <td className="num">{inSlot.length}</td>
                     <td className="num">{inSlot.reduce((a, x) => a + x.capacity, 0)}</td>
-                    <td className="num">{participants - atMarket}</td>
+                    <td className="num">{participants}</td>
                   </tr>
                 );
               })}
@@ -126,13 +126,13 @@ function Schedule() {
         </div>
       </Panel>
       <EntityEditor
-        title="Sitzungen"
-        description="Eine Sitzung verbindet Thema, Raum und Zeitfenster. Ein Raum kann zur selben Zeit nur einmal belegt werden; die Plätze dürfen die Raumkapazität nicht überschreiten."
+        title="Gesprächsrunden"
+        description="Eine Gesprächsrunde verbindet Thema, Raum und Zeitfenster. Ein Raum ist pro Zeitfenster nur einmal belegbar; die Plätze dürfen die Raumkapazität nicht überschreiten."
         rows={sessionRows}
         rowLabel={(r) => `${r.topic} in ${r.room?.name ?? '?'}`}
-        addLabel="Sitzung hinzufügen"
+        addLabel="Gesprächsrunde hinzufügen"
         editable={editable}
-        lockedReason={LOCKED}
+        lockedReason={s.event.archived ? undefined : LOCKED}
         columns={[
           { header: 'Zeitfenster', cell: (r) => slotLabel(r.slotId) },
           { header: 'Thema', cell: (r) => r.topic },
